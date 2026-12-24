@@ -1,0 +1,197 @@
+# Compilación de emusoto (Arcilla) para iPhone en los Mac de Codemagic (no hace falta tener un Mac).
+# Genera el proyecto con XcodeGen, firma la app y la sube a TestFlight.
+# NO se ejecuta nada hasta que conectes este repositorio en Codemagic y lances la compilación.
+#
+# Variables: Codemagic → aplicación emusoto-ios → Environment variables → grupo `emusoto_ios` (todas "secure").
+#   APP_STORE_CONNECT_ISSUER_ID       Issuer ID (App Store Connect → Usuarios y acceso → Integraciones)
+#   APP_STORE_CONNECT_KEY_IDENTIFIER  Key ID de la clave de API
+#   APP_STORE_CONNECT_PRIVATE_KEY     contenido del archivo AuthKey_XXXX.p8
+#   CERTIFICATE_PRIVATE_KEY           clave RSA del certificado de distribución
+# El Apple ID de la ficha de emusoto va abajo, en vars (no es secreto): se rellena al crear la app en App Store Connect.
+
+workflows:
+  ios-testflight:
+    name: emusoto · iOS · TestFlight
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    cache: &cache
+      cache_paths:
+        - $HOME/motor-azahar
+        - $HOME/motor-melonds
+    environment:
+      groups:
+        - emusoto_ios
+      xcode: &xcode 26.5
+      vars:
+        BUNDLE_ID: es.emesoto.emusoto
+        XCODE_PROJECT: Arcilla.xcodeproj
+        XCODE_SCHEME: Arcilla
+        APP_STORE_APPLE_ID: "6850080486"
+    scripts:
+      - name: Comprobar las claves de Apple
+        script: |
+          set -e
+          FALTAN=""
+          for V in APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_KEY_IDENTIFIER APP_STORE_CONNECT_PRIVATE_KEY CERTIFICATE_PRIVATE_KEY; do
+            eval "VAL=\${$V}"
+            if [ -z "$VAL" ]; then FALTAN="$FALTAN $V"; fi
+          done
+          if [ -n "$FALTAN" ]; then
+            echo "Faltan variables en el grupo emusoto_ios de Codemagic:$FALTAN"
+            exit 1
+          fi
+          if [ "$APP_STORE_APPLE_ID" = "PENDIENTE" ]; then
+            echo "Falta el Apple ID de la app en codemagic.yaml (vars → APP_STORE_APPLE_ID)."
+            exit 1
+          fi
+
+      - name: Número de compilación
+        script: |
+          set -e
+          ULTIMO=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" || echo 0)
+          NUEVO=$((ULTIMO + 1))
+          echo "Compilación número $NUEVO"
+          sed -i '' "s/CURRENT_PROJECT_VERSION: \"1\"/CURRENT_PROJECT_VERSION: \"$NUEVO\"/" project.yml
+          grep -q "CURRENT_PROJECT_VERSION: \"$NUEVO\"" project.yml
+
+      - &motor_3ds
+        name: Motor de 3DS (Azahar) y MoltenVK
+        script: |
+          set -e
+          MVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar"
+          MVK_SHA="b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1"
+          RAIZ="$PWD"
+          rm -rf _descargas Vendor
+          mkdir -p _descargas Vendor/MoltenVK
+          cd _descargas
+
+          # Azahar con nuestros parches (parches/LEEME.md): se envuelve en un .framework para poder firmarlo
+          (cd "$RAIZ" && bash scripts/compilar_azahar.sh "$HOME/motor-azahar")
+          DYLIB="$HOME/motor-azahar/azahar_libretro.dylib"
+          FW="$RAIZ/Vendor/azahar_libretro.framework"
+          mkdir -p "$FW"
+          cp "$DYLIB" "$FW/azahar_libretro"
+          codesign --remove-signature "$FW/azahar_libretro" || true
+          install_name_tool -id @rpath/azahar_libretro.framework/azahar_libretro "$FW/azahar_libretro"
+          cat > "$FW/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleExecutable</key><string>azahar_libretro</string>
+            <key>CFBundleIdentifier</key><string>es.emesoto.emusoto.azahar</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>azahar_libretro</string>
+            <key>CFBundlePackageType</key><string>FMWK</string>
+            <key>CFBundleShortVersionString</key><string>2127.1.1</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+            <key>MinimumOSVersion</key><string>14.0</string>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$FW/Info.plist"
+          lipo -info "$FW/azahar_libretro"
+          python3 "$RAIZ/scripts/comprobar_motor.py" "$FW/azahar_libretro"
+          otool -L "$FW/azahar_libretro"
+          otool -l "$FW/azahar_libretro" | grep -A4 "LC_BUILD_VERSION\|LC_VERSION_MIN\|LC_ENCRYPTION_INFO" || true
+
+          # MoltenVK: Vulkan sobre Metal (versión estática) y sus cabeceras
+          curl -fsSL -o moltenvk.tar "$MVK_URL"
+          echo "$MVK_SHA  moltenvk.tar" | shasum -a 256 -c -
+          tar -xf moltenvk.tar
+          XCF=$(find . -type d -name MoltenVK.xcframework -path "*static*" | head -1)
+          if [ -z "$XCF" ]; then XCF=$(find . -type d -name MoltenVK.xcframework | head -1); fi
+          CABECERA=$(find . -type f -path "*/include/vulkan/vulkan.h" | head -1)
+          if [ -z "$XCF" ] || [ -z "$CABECERA" ]; then echo "No se encontró MoltenVK en el tar"; find . -maxdepth 4; exit 1; fi
+          INCLUDE=$(dirname "$(dirname "$CABECERA")")
+          echo "MoltenVK: $XCF · cabeceras: $INCLUDE"
+          cp -R "$XCF" "$RAIZ/Vendor/MoltenVK/"
+          cp -R "$INCLUDE" "$RAIZ/Vendor/MoltenVK/include"
+          ls "$RAIZ/Vendor/MoltenVK/MoltenVK.xcframework"
+          ls "$RAIZ/Vendor/MoltenVK/include"
+
+      - &motor_ds
+        name: Motor de DS (melonDS DS)
+        script: |
+          set -e
+          # Con el parche del 3D en HD (parches/LEEME.md)
+          bash scripts/compilar_melonds.sh "$HOME/motor-melonds"
+          ZIP="$HOME/motor-melonds/melondsds_libretro.zip"
+          bash scripts/envolver_nucleo.sh melondsds_libretro "$ZIP" "$(cat "$ZIP.sha256")" "1.4.0"
+      - &motor_gba
+        name: Motor de GBA y Game Boy (mGBA)
+        script: |
+          set -e
+          bash scripts/envolver_nucleo.sh mgba_libretro \
+            "nucleos/mgba_libretro_ios-2026-12-21.zip" \
+            "7fd088cd322fe8df31a7ff3bc9f48fe71473426a7658e53848622b967b0eede7" "0.11"
+
+      - &motor_psp
+        name: Motor de PSP (PPSSPP)
+        script: |
+          set -e
+          bash scripts/envolver_nucleo.sh ppsspp_libretro \
+            "nucleos/ppsspp_libretro_ios-2026-12-22.zip" \
+            "984b8837ead62a0aa6a7e0dcec317b3b852469579493c58e2309946b5ed88c18" "2026.12.22" "15.0"
+
+      - &proyecto
+        name: Proyecto de Xcode (XcodeGen)
+        script: |
+          set -e
+          python3 scripts/separar_carcasas.py
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+
+      - name: Firma (certificado y perfil de la App Store)
+        script: |
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --create
+          keychain add-certificates
+          xcode-project use-profiles
+
+      - name: Compilar el .ipa
+        script: |
+          xcode-project build-ipa --project "$XCODE_PROJECT" --scheme "$XCODE_SCHEME"
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - /tmp/azahar.log
+      - /tmp/melonds.log
+
+    publishing:
+      app_store_connect:
+        api_key: $APP_STORE_CONNECT_PRIVATE_KEY
+        key_id: $APP_STORE_CONNECT_KEY_IDENTIFIER
+        issuer_id: $APP_STORE_CONNECT_ISSUER_ID
+        # Solo se sube a TestFlight: las pruebas internas (cuentas del equipo) no necesitan revisión.
+        submit_to_testflight: false
+
+  # Solo comprueba que el proyecto compila: sin firma, sin claves de Apple y sin subir nada.
+  ios-comprobar:
+    name: emusoto · iOS · Solo compilar (no sube nada)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    cache: *cache
+    environment:
+      xcode: *xcode
+    scripts:
+      - *motor_3ds
+      - *motor_ds
+      - *motor_gba
+      - *motor_psp
+      - *proyecto
+      - name: Compilar sin firmar
+        script: |
+          set -e
+          set -o pipefail
+          xcodebuild build -project Arcilla.xcodeproj -scheme Arcilla -configuration Release \
+            -destination "generic/platform=iOS" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            2>&1 | tee /tmp/compilar.log | grep -E "error:|warning: .*Arcilla|BUILD" || { tail -80 /tmp/compilar.log; exit 1; }
+          grep -q "BUILD SUCCEEDED" /tmp/compilar.log
+    artifacts:
+      - /tmp/compilar.log
+      - /tmp/azahar.log
+      - /tmp/melonds.log

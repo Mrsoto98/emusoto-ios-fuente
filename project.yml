@@ -1,0 +1,166 @@
+# Proyecto de Xcode descrito en texto. Codemagic genera el .xcodeproj con XcodeGen (`xcodegen generate`).
+name: Arcilla
+# Las carcasas que se descargan al elegirlas. Lo crea scripts/separar_carcasas.py, que hay que pasar antes de generar el proyecto
+include:
+  - Generado/descargas.yml
+options:
+  bundleIdPrefix: es.emesoto
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: es
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    CLANG_CXX_LANGUAGE_STANDARD: gnu++17  # localroom.cpp
+    TARGETED_DEVICE_FAMILY: "1"          # solo iPhone de momento
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    CODE_SIGN_STYLE: Manual              # Codemagic pone el certificado y el perfil
+
+packages:
+  ZIPFoundation:                         # abrir los .zip de los juegos
+    url: https://github.com/weichsel/ZIPFoundation
+    from: "0.9.19"
+
+targets:
+  Arcilla:
+    type: application
+    platform: iOS
+    scheme: {}                           # esquema compartido «Arcilla» para xcodebuild
+    sources:
+      - path: Arcilla
+        excludes:
+          - "Resources/**"
+          - "Info.plist"
+          - "Core/rcheevos/LEEME.md"
+      # Carpetas tal cual dentro de la app (Bundle.main.url(..., subdirectory: "Estilos"))
+      - path: Arcilla/Resources/Estilos
+        type: folder
+        buildPhase: resources
+      - path: Generado/Carcasas
+        type: folder
+        buildPhase: resources
+      # Los botones de la app a juego con cada carcasa (arte/scripts/mkbotones.py de emesoto)
+      - path: Arcilla/Resources/Botones
+        type: folder
+        buildPhase: resources
+      - path: Arcilla/Resources/Marcos
+        type: folder
+        buildPhase: resources
+      # Lista de juegos de Game Boy y GBA, para encontrar su portada
+      - path: Arcilla/Resources/Portadas
+        type: folder
+        buildPhase: resources
+      - path: Arcilla/Resources/Licencias
+        type: folder
+        buildPhase: resources
+      # Letras y datos que necesita el motor de PSP (de https://buildbot.libretro.com/assets/system/PPSSPP.zip, sin lo que no usa)
+      - path: Arcilla/Resources/PPSSPP
+        type: folder
+        buildPhase: resources
+      # El traductor de «Traducir juego»: motor de Firefox y letra de los rótulos
+      - path: Arcilla/Resources/Traductor
+        type: folder
+        buildPhase: resources
+      # Lo que Apple pide declarar para publicar
+      - path: Arcilla/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      # Traducciones (las genera scripts/traducciones.py)
+      - path: Arcilla/Resources/Idiomas
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: es.emesoto.emusoto
+        PRODUCT_NAME: Arcilla
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Las guarda Apple y no cuentan en el tamaño de la app
+        ENABLE_ON_DEMAND_RESOURCES: YES
+        EMBED_ASSET_PACKS_IN_PRODUCT_BUNDLE: NO
+        INFOPLIST_FILE: Arcilla/Info.plist
+        # XcodeGen pone "1,2" (iPhone y iPad) en el target si no se dice aquí
+        TARGETED_DEVICE_FAMILY: "1"
+        # Puente con el motor (C / Objective-C) y cabeceras de Vulkan de MoltenVK
+        SWIFT_OBJC_BRIDGING_HEADER: Arcilla/Core/Arcilla-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/Arcilla/Core
+          - $(SRCROOT)/Arcilla/Core/rcheevos/include
+          - $(SRCROOT)/Arcilla/Core/rcheevos/src
+          - $(SRCROOT)/Vendor/MoltenVK/include
+        # RetroAchievements (rcheevos) solo se usa en la DS: sin las sumas de discos, 3DS y zip
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - $(inherited)
+          - RC_HASH_NO_DISC
+          - RC_HASH_NO_ENCRYPTED
+          - RC_HASH_NO_ZIP
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lc++
+          - -lz
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+    # Vendor/ no está en git: Codemagic lo descarga y lo comprueba antes de generar el proyecto
+    dependencies:
+      - package: ZIPFoundation
+      - framework: Vendor/MoltenVK/MoltenVK.xcframework   # Vulkan sobre Metal (estática)
+        embed: false
+      - framework: Vendor/azahar_libretro.framework        # motor de 3DS: se abre con dlopen
+        embed: true
+        link: false
+        codeSign: true
+      - framework: Vendor/melondsds_libretro.framework     # motor de DS: se abre con dlopen
+        embed: true
+        link: false
+        codeSign: true
+      - framework: Vendor/mgba_libretro.framework     # motor de GBA y Game Boy: se abre con dlopen
+        embed: true
+        link: false
+        codeSign: true
+      - framework: Vendor/ppsspp_libretro.framework     # motor de PSP: se abre con dlopen
+        embed: true
+        link: false
+        codeSign: true
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: IOSurface.framework
+      - sdk: IOKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: UIKit.framework
+      - sdk: GameController.framework
+      - sdk: PhotosUI.framework
+      - sdk: WebKit.framework
+      - sdk: Vision.framework
+      - sdk: CryptoKit.framework
+      - sdk: Network.framework
+    info:
+      path: Arcilla/Info.plist
+      properties:
+        CFBundleDisplayName: "emusoto: Emulador"
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: es
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Un emulador ocupa toda la pantalla: sin pantalla partida en iPad (si no, Apple exige el modo del revés)
+        UIRequiresFullScreen: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        # Carpeta «Archivos → En mi iPhone → emusoto» para copiar los juegos (plan §4.4)
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        # Para los juegos de DS que piden soplar o hablar. Traducido en InfoPlist.strings (scripts/traducciones.py)
+        NSMicrophoneUsageDescription: "Para los juegos de DS que te piden soplar o hablar. El sonido solo lo usa el juego: no se graba ni se envía."
+        # «Jugar juntos»: las salas de DS y 3DS que hay en la misma wifi
+        NSLocalNetworkUsageDescription: "Para jugar juntos con otros móviles de tu Wi-Fi, en los juegos de DS y 3DS."
+        NSBonjourServices:
+          - _emusoto-ds._udp
+          - _emusoto-3ds._udp
+        ITSAppUsesNonExemptEncryption: false

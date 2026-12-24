@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "用于需要吹气或说话的 DS 游戏。声音只供游戏使用，不会录制或发送。";
+"NSLocalNetworkUsageDescription" = "用于在 DS 和 3DS 游戏中与同一 Wi-Fi 里的其他手机一起玩。";

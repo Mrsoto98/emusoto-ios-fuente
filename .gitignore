@@ -1,0 +1,16 @@
+# El proyecto de Xcode lo genera XcodeGen a partir de project.yml
+*.xcodeproj/
+Arcilla/Info.plist
+build/
+DerivedData/
+_tmp/
+*.p8
+*.pem
+*.mobileprovision
+codemagic_private_key*
+.DS_Store
+# Motor y MoltenVK: los descarga Codemagic
+Vendor/
+# Las carcasas separadas: las crea scripts/separar_carcasas.py
+Generado/
+_descargas/

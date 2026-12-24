@@ -1,0 +1,75 @@
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 998bec7..1623e56 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -2,8 +2,11 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <cctype>
+ #include <list>
++#include <memory>
+ #include <numeric>
++#include <string>
+ #include <vector>
+ #include <math.h>
+ #include <stdint.h>
+@@ -43,6 +46,8 @@
+ #include "common/logging/filter.h"
+ #include "common/settings.h"
+ #include "common/string_util.h"
++#include "core/cheats/cheats.h"
++#include "core/cheats/gateway_cheat.h"
+ #include "core/core.h"
+ #include "core/frontend/applets/default_applets.h"
+ #include "core/frontend/image_interface.h"
+@@ -761,6 +766,47 @@ size_t retro_get_memory_size(unsigned id) {
+     return 0;
+ }
+ 
+-void retro_cheat_reset() {}
++// The cheats are run by the thread of the emulated CPU, which is the one that calls these
++void retro_cheat_reset() {
++    auto& engine = Core::System::GetInstance().CheatEngine();
++    while (!engine.GetCheats().empty())
++        engine.RemoveCheat(0);
++}
++
++// Pairs of hexadecimal numbers of 8 digits (the format of Gateway and Action Replay), separated by anything
++void retro_cheat_set(unsigned index, bool enabled, const char* code) {
++    if (!enabled || code == nullptr)
++        return;
+ 
+-void retro_cheat_set(unsigned index, bool enabled, const char* code) {}
++    std::vector<std::string> words;
++    std::string word;
++    for (const char* c = code;; c++) {
++        if (std::isxdigit(static_cast<unsigned char>(*c))) {
++            word += *c;
++            continue;
++        }
++        if (word.size() == 16) {
++            words.push_back(word.substr(0, 8));
++            words.push_back(word.substr(8));
++        } else if (word.size() == 8) {
++            words.push_back(word);
++        } else if (!word.empty()) {
++            LOG_ERROR(Core_Cheats, "Cheat {} ignored, it has a wrong number: {}", index, word);
++            return;
++        }
++        word.clear();
++        if (*c == '\0')
++            break;
++    }
++    if (words.empty() || words.size() % 2 != 0) {
++        LOG_ERROR(Core_Cheats, "Cheat {} ignored, it is not complete", index);
++        return;
++    }
++
++    std::string lines;
++    for (std::size_t i = 0; i < words.size(); i += 2)
++        lines += words[i] + ' ' + words[i + 1] + '\n';
++    auto cheat = std::make_shared<Cheats::GatewayCheat>(fmt::format("{}", index), lines, "");
++    cheat->SetEnabled(true);
++    Core::System::GetInstance().CheatEngine().AddCheat(std::move(cheat));
++}

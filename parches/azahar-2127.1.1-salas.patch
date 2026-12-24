@@ -1,0 +1,399 @@
+diff --git a/src/citra_libretro/CMakeLists.txt b/src/citra_libretro/CMakeLists.txt
+index e28f994..f71a300 100644
+--- a/src/citra_libretro/CMakeLists.txt
++++ b/src/citra_libretro/CMakeLists.txt
+@@ -27,6 +27,8 @@ endif()
+ add_library(citra_libretro SHARED
+         citra_libretro.cpp
+         citra_libretro.h
++        rooms.cpp
++        rooms.h
+         $<TARGET_OBJECTS:citra_libretro_common>)
+ 
+ set_target_properties(citra_libretro PROPERTIES OUTPUT_NAME "azahar_libretro")
+@@ -49,7 +51,7 @@ target_compile_definitions(video_core PRIVATE HAVE_LIBRETRO)
+ target_compile_definitions(audio_core PRIVATE HAVE_LIBRETRO)
+ target_compile_definitions(input_common PRIVATE HAVE_LIBRETRO)
+ 
+-target_link_libraries(citra_libretro PRIVATE citra_common citra_core)
++target_link_libraries(citra_libretro PRIVATE citra_common citra_core network)
+ target_link_libraries(citra_libretro PRIVATE Boost::boost dds-ktx libretro tsl::robin_map)
+ if(ENABLE_VULKAN)
+   target_link_libraries(citra_libretro PRIVATE sirit vulkan-headers vma)
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 54df4dc..998bec7 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -32,6 +32,7 @@
+ #include "citra_libretro/core_settings.h"
+ #include "citra_libretro/environment.h"
+ #include "citra_libretro/input/input_factory.h"
++#include "citra_libretro/rooms.h"
+ 
+ #include "common/arch.h"
+ #if CITRA_ARCH(x86_64)
+@@ -88,6 +89,7 @@ void retro_init() {
+         std::make_shared<Frontend::ImageInterface>());
+ 
+     LibRetro::Input::Init();
++    LibRetro::Rooms::Init();
+ }
+ 
+ void retro_deinit() {
+@@ -96,6 +98,7 @@ void retro_deinit() {
+         Core::System::GetInstance().Shutdown();
+     }
+ 
++    LibRetro::Rooms::Shutdown();
+     LibRetro::Input::Shutdown();
+ 
+     delete emu_instance;
+@@ -644,6 +647,7 @@ bool retro_load_game(const struct retro_game_info* info) {
+ 
+ void retro_unload_game() {
+     LOG_DEBUG(Frontend, "Unloading game...");
++    LibRetro::Rooms::LeaveRoom();
+     Core::System::GetInstance().Shutdown();
+ }
+ 
+diff --git a/src/citra_libretro/libretro.osx.def b/src/citra_libretro/libretro.osx.def
+index 53a556a..014de5f 100644
+--- a/src/citra_libretro/libretro.osx.def
++++ b/src/citra_libretro/libretro.osx.def
+@@ -25,3 +25,7 @@ _retro_unload_game
+ _retro_get_region
+ _retro_get_memory_data
+ _retro_get_memory_size
++_emusoto_room_create
++_emusoto_room_join
++_emusoto_room_leave
++_emusoto_room_members
+diff --git a/src/citra_libretro/rooms.cpp b/src/citra_libretro/rooms.cpp
+new file mode 100644
+index 0000000..29d0f2c
+--- /dev/null
++++ b/src/citra_libretro/rooms.cpp
+@@ -0,0 +1,222 @@
++// Copyright Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++// Local wireless between several devices, for frontends that know about these functions. They are
++// not part of libretro. Create and join wait for the connection, so call them out of the main
++// thread. The game has to be running, because the room needs to know the console.
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++
++#include "citra_libretro/rooms.h"
++#include "core/core.h"
++#include "core/hle/service/cfg/cfg.h"
++#include "network/network.h"
++#include "network/room.h"
++#include "network/room_member.h"
++#include "network/verify_user.h"
++
++#if defined(_WIN32)
++#define ROOMS_API extern "C" __declspec(dllexport)
++#else
++#define ROOMS_API extern "C" __attribute__((visibility("default")))
++#endif
++
++namespace {
++
++using Network::RoomMember;
++
++enum Result : int {
++    Ok = 0,
++    NotReady = -1,
++    CouldNotCreate = -2,
++    CouldNotConnect = -3,
++    NameTaken = -4,
++    RoomFull = -5,
++    WrongVersion = -6,
++    SameConsole = -7,
++    Other = -8,
++};
++
++std::mutex action_mutex; ///< One action at a time
++std::mutex info_mutex;   ///< For what the network thread writes and the interface reads
++std::string member_names;
++int last_error = Ok;
++bool is_started = false;
++
++int ToResult(RoomMember::Error error) {
++    switch (error) {
++    case RoomMember::Error::NameCollision:
++        return NameTaken;
++    case RoomMember::Error::MacCollision:
++    case RoomMember::Error::ConsoleIdCollision:
++        return SameConsole;
++    case RoomMember::Error::WrongVersion:
++        return WrongVersion;
++    case RoomMember::Error::RoomIsFull:
++        return RoomFull;
++    case RoomMember::Error::LostConnection:
++    case RoomMember::Error::CouldNotConnect:
++        return CouldNotConnect;
++    default:
++        return Other;
++    }
++}
++
++void SetError(int error) {
++    std::scoped_lock lock{info_mutex};
++    last_error = error;
++}
++
++int GetError() {
++    std::scoped_lock lock{info_mutex};
++    return last_error;
++}
++
++bool IsInRoom(const RoomMember& member) {
++    const auto state = member.GetState();
++    return state == RoomMember::State::Joined || state == RoomMember::State::Moderator;
++}
++
++/// Joins a room and waits until it accepts or rejects this console.
++int Join(const std::string& nickname, const char* address, u16 port) {
++    auto member = Network::GetRoomMember().lock();
++    auto& system = Core::System::GetInstance();
++    if (!member || !system.IsPoweredOn()) {
++        return NotReady;
++    }
++    const auto console_id = Service::CFG::GetConsoleIdHash(system);
++    // The game already knows this address. If somebody else has it, the room gives another one
++    auto mac = Service::CFG::GetConsoleMacAddress(system);
++    for (int attempt = 0; attempt < 2; attempt++) {
++        SetError(Ok);
++        member->Join(nickname, console_id, address, port, 0, mac);
++        for (int i = 0; i < 60 && member->GetState() == RoomMember::State::Joining; i++) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        }
++        if (IsInRoom(*member)) {
++            return Ok;
++        }
++        // The reason is only known for sure when its thread has finished
++        member->Leave();
++        const int error = GetError();
++        if (error != SameConsole) {
++            return error == Ok ? CouldNotConnect : error;
++        }
++        mac = Network::NoPreferredMac;
++    }
++    return SameConsole;
++}
++
++void Leave() {
++    // Also if the connection was lost: it is what ends its thread
++    if (auto member = Network::GetRoomMember().lock()) {
++        member->Leave();
++    }
++    if (auto room = Network::GetRoom().lock(); room && room->GetState() == Network::Room::State::Open) {
++        room->Destroy();
++    }
++    std::scoped_lock lock{info_mutex};
++    member_names.clear();
++}
++
++} // namespace
++
++namespace LibRetro::Rooms {
++
++void Init() {
++    std::scoped_lock lock{action_mutex};
++    if (is_started || !Network::Init()) {
++        return;
++    }
++    is_started = true;
++    auto member = Network::GetRoomMember().lock();
++    member->BindOnError([](const RoomMember::Error& error) { SetError(ToResult(error)); });
++    // It comes from the thread that writes the list of members
++    RoomMember* const raw_member = member.get();
++    member->BindOnRoomInformationChanged([raw_member](const Network::RoomInformation&) {
++        std::string names;
++        for (const auto& info : raw_member->GetMemberInformation()) {
++            names += info.nickname + "\n";
++        }
++        std::scoped_lock info_lock{info_mutex};
++        member_names = std::move(names);
++    });
++}
++
++void Shutdown() {
++    std::scoped_lock lock{action_mutex};
++    if (!is_started) {
++        return;
++    }
++    Leave();
++    Network::Shutdown();
++    is_started = false;
++}
++
++void LeaveRoom() {
++    std::scoped_lock lock{action_mutex};
++    if (is_started) {
++        Leave();
++    }
++}
++
++} // namespace LibRetro::Rooms
++
++/// Opens a room in this device and enters it. Returns 0, or a negative number if it fails.
++ROOMS_API int emusoto_room_create(const char* nickname, uint16_t port, int max_players) {
++    std::scoped_lock lock{action_mutex};
++    if (!is_started) {
++        return NotReady;
++    }
++    Leave();
++    auto room = Network::GetRoom().lock();
++    const u32 slots = static_cast<u32>(std::clamp(max_players, 2, 16));
++    if (!room->Create("emusoto", "", "", port, "", slots, nickname, "", 0,
++                      std::make_unique<Network::VerifyUser::NullBackend>(), {})) {
++        return CouldNotCreate;
++    }
++    const int result = Join(nickname, "127.0.0.1", port);
++    if (result != Ok) {
++        Leave();
++    }
++    return result;
++}
++
++/// Enters the room of another device. Returns 0, or a negative number if it fails.
++ROOMS_API int emusoto_room_join(const char* nickname, const char* address, uint16_t port) {
++    std::scoped_lock lock{action_mutex};
++    if (!is_started) {
++        return NotReady;
++    }
++    Leave();
++    return Join(nickname, address, port);
++}
++
++/// Leaves the room, and closes it if it is in this device.
++ROOMS_API void emusoto_room_leave() {
++    LibRetro::Rooms::LeaveRoom();
++}
++
++/// Writes the names of who is in the room, one in each line, and returns how many there are.
++/// It returns -1 out of a room.
++ROOMS_API int emusoto_room_members(char* names, size_t size) {
++    auto member = Network::GetRoomMember().lock();
++    if (!member || !IsInRoom(*member)) {
++        return -1;
++    }
++    std::scoped_lock lock{info_mutex};
++    if (names && size > 0) {
++        const size_t length = std::min(size - 1, member_names.size());
++        std::memcpy(names, member_names.data(), length);
++        names[length] = '\0';
++    }
++    return static_cast<int>(std::count(member_names.begin(), member_names.end(), '\n'));
++}
+diff --git a/src/citra_libretro/rooms.h b/src/citra_libretro/rooms.h
+new file mode 100644
+index 0000000..0d52cc8
+--- /dev/null
++++ b/src/citra_libretro/rooms.h
+@@ -0,0 +1,14 @@
++// Copyright Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#pragma once
++
++namespace LibRetro::Rooms {
++
++/// It has to be ready before the game is loaded: the wireless of the console looks for it then.
++void Init();
++void Shutdown();
++void LeaveRoom();
++
++} // namespace LibRetro::Rooms
+diff --git a/src/core/hle/service/nwm/nwm_uds.cpp b/src/core/hle/service/nwm/nwm_uds.cpp
+index 8285ef4..891b904 100644
+--- a/src/core/hle/service/nwm/nwm_uds.cpp
++++ b/src/core/hle/service/nwm/nwm_uds.cpp
+@@ -1528,13 +1528,14 @@ void NWM_UDS::SetApplicationData(Kernel::HLERequestContext& ctx) {
+ void NWM_UDS::GetApplicationData(Kernel::HLERequestContext& ctx) {
+     IPC::RequestParser rp(ctx);
+     u32 input_size = rp.Pop<u32>();
+-    u8 appdata_size = network_info.application_data_size;
++    // As u32: with an u8 the rest of the word keeps what was there, and the game reads all of it
++    const u32 appdata_size = network_info.application_data_size;
+ 
+     IPC::RequestBuilder rb = rp.MakeBuilder(2, 2);
+     rb.Push(ResultSuccess);
+ 
+     if (input_size < appdata_size) {
+-        rb.Push(0);
++        rb.Push<u32>(0);
+         return;
+     }
+ 
+diff --git a/src/network/room.cpp b/src/network/room.cpp
+index a30ab0a..d796db9 100644
+--- a/src/network/room.cpp
++++ b/src/network/room.cpp
+@@ -6,7 +6,6 @@
+ #include <atomic>
+ #include <mutex>
+ #include <random>
+-#include <regex>
+ #include <sstream>
+ #include <thread>
+ #include "common/logging/log.h"
+@@ -569,10 +568,10 @@ void Room::RoomImpl::HandleModGetBanListPacket(const ENetEvent* event) {
+ }
+ 
+ bool Room::RoomImpl::IsValidNickname(const std::string& nickname) const {
+-    // A nickname is valid if it matches the regex and is not already taken by anybody else in the
++    // A nickname is valid if it has a sensible length and is not already taken by anybody else in the
+     // room.
+-    const std::regex nickname_regex("^[ a-zA-Z0-9._-]{4,20}$");
+-    if (!std::regex_match(nickname, nickname_regex))
++    // Names can be short and have accents, as people write them
++    if (nickname.empty() || nickname.size() > 40)
+         return false;
+ 
+     std::lock_guard lock(member_mutex);
+diff --git a/src/network/room_member.cpp b/src/network/room_member.cpp
+index decc4e5..f2d0877 100644
+--- a/src/network/room_member.cpp
++++ b/src/network/room_member.cpp
+@@ -160,7 +160,7 @@ void RoomMember::RoomMemberImpl::MemberLoop() {
+     while (IsConnected()) {
+         std::lock_guard network_lock(network_mutex);
+         ENetEvent event;
+-        if (enet_host_service(client, &event, 16) > 0) {
++        if (enet_host_service(client, &event, 2) > 0) {
+             switch (event.type) {
+             case ENET_EVENT_TYPE_RECEIVE:
+                 switch (event.packet->data[0]) {
+@@ -680,11 +680,16 @@ void RoomMember::Unbind(CallbackHandle<T> handle) {
+ 
+ void RoomMember::Leave() {
+     room_member_impl->SetState(State::Idle);
+-    room_member_impl->loop_thread->join();
+-    room_member_impl->loop_thread.reset();
++    // There is no thread if the connection was never made
++    if (room_member_impl->loop_thread) {
++        room_member_impl->loop_thread->join();
++        room_member_impl->loop_thread.reset();
++    }
+ 
+-    enet_host_destroy(room_member_impl->client);
+-    room_member_impl->client = nullptr;
++    if (room_member_impl->client) {
++        enet_host_destroy(room_member_impl->client);
++        room_member_impl->client = nullptr;
++    }
+ }
+ 
+ template void RoomMember::Unbind(CallbackHandle<WifiPacket>);

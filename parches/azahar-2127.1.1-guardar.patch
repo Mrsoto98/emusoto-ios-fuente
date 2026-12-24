@@ -1,0 +1,207 @@
+diff --git a/src/common/zstd_compression.cpp b/src/common/zstd_compression.cpp
+index 24ff0ae..af1916a 100644
+--- a/src/common/zstd_compression.cpp
++++ b/src/common/zstd_compression.cpp
+@@ -7,6 +7,9 @@
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+ #include <algorithm>
++#include <cstring>
++#include <memory>
++#include <thread>
+ #include <chrono>
+ #include <ctime>
+ #include <mutex>
+@@ -52,6 +55,34 @@ std::vector<u8> CompressDataZSTDDefault(std::span<const u8> source) {
+     return CompressDataZSTD(source, ZSTD_CLEVEL_DEFAULT);
+ }
+ 
++std::vector<u8> CompressDataZSTDFast(std::span<const u8> source, std::span<const u8> header) {
++    constexpr int Level = 1;
++    constexpr unsigned MaxWorkers = 4;
++    const std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context{ZSTD_createCCtx(),
++                                                                       &ZSTD_freeCCtx};
++    if (!context) {
++        LOG_ERROR(Common, "Error creating the ZSTD context");
++        return {};
++    }
++    ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, Level);
++    // Refused if zstd was built without threads, and then it is done in this one
++    ZSTD_CCtx_setParameter(
++        context.get(), ZSTD_c_nbWorkers,
++        static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 2, 1U, MaxWorkers)));
++
++    // Not a vector, which would fill with zeros much more memory than what is going to be used
++    const std::size_t bound = ZSTD_compressBound(source.size());
++    const auto target = std::make_unique_for_overwrite<u8[]>(header.size() + bound);
++    std::memcpy(target.get(), header.data(), header.size());
++    const std::size_t size = ZSTD_compress2(context.get(), target.get() + header.size(), bound,
++                                            source.data(), source.size());
++    if (ZSTD_isError(size)) {
++        LOG_ERROR(Common, "Error compressing ZSTD data: {} ({})", ZSTD_getErrorName(size), size);
++        return {};
++    }
++    return {target.get(), target.get() + header.size() + size};
++}
++
+ std::size_t GetDecompressedSize(std::span<const u8> compressed) {
+     return ZSTD_getFrameContentSize(compressed.data(), compressed.size());
+ }
+diff --git a/src/common/zstd_compression.h b/src/common/zstd_compression.h
+index 606bb5f..c1924c0 100644
+--- a/src/common/zstd_compression.h
++++ b/src/common/zstd_compression.h
+@@ -39,6 +39,17 @@ namespace Common::Compression {
+  */
+ [[nodiscard]] std::vector<u8> CompressDataZSTDDefault(std::span<const u8> source);
+ 
++/**
++ * Compresses a big memory region as fast as possible: with the lowest level and several threads.
++ *
++ * @param source the uncompressed source memory region.
++ * @param header what goes before the compressed data, as it is.
++ *
++ * @return the header and the compressed data, or nothing if it failed.
++ */
++[[nodiscard]] std::vector<u8> CompressDataZSTDFast(std::span<const u8> source,
++                                                   std::span<const u8> header);
++
+ /**
+  * Gets the decompressed size of the specified Zstandard compressed memory region.
+  *
+diff --git a/src/core/savestate.cpp b/src/core/savestate.cpp
+index 2337bcc..8748793 100644
+--- a/src/core/savestate.cpp
++++ b/src/core/savestate.cpp
+@@ -2,8 +2,13 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <algorithm>
+ #include <chrono>
++#include <cstring>
++#include <memory>
+ #include <sstream>
++#include <stdexcept>
++#include <streambuf>
+ #include <cryptopp/hex.h>
+ #include <fmt/ranges.h>
+ #include "common/archives.h"
+@@ -244,15 +249,68 @@ void System::LoadState(u32 slot) {
+     ia&* this;
+ }
+ 
++namespace {
++
++/// A moment takes more than 260 MB before compressing it. An ostringstream grows by copying itself
++/// and has to be copied once more to be read, which needs four times that memory and most of the
++/// time. This one writes straight into a block that is only touched as far as it is used.
++class MemoryWriteBuffer final : public std::streambuf {
++public:
++    explicit MemoryWriteBuffer(std::size_t capacity_)
++        : capacity(capacity_), data(std::make_unique_for_overwrite<u8[]>(capacity_)) {}
++
++    std::span<const u8> Written() const {
++        return {data.get(), size};
++    }
++
++protected:
++    std::streamsize xsputn(const char* source, std::streamsize count) override {
++        const auto bytes = static_cast<std::size_t>(count);
++        if (bytes > capacity - size) {
++            const std::size_t new_capacity = std::max(capacity * 2, size + bytes);
++            auto grown = std::make_unique_for_overwrite<u8[]>(new_capacity);
++            std::memcpy(grown.get(), data.get(), size);
++            data = std::move(grown);
++            capacity = new_capacity;
++        }
++        std::memcpy(data.get() + size, source, bytes);
++        size += bytes;
++        return count;
++    }
++
++    int_type overflow(int_type character) override {
++        if (!traits_type::eq_int_type(character, traits_type::eof())) {
++            const char byte = traits_type::to_char_type(character);
++            xsputn(&byte, 1);
++        }
++        return traits_type::not_eof(character);
++    }
++
++private:
++    std::size_t capacity;
++    std::size_t size{};
++    std::unique_ptr<u8[]> data;
++};
++
++/// Reads a block of memory without copying it first
++class MemoryReadBuffer final : public std::streambuf {
++public:
++    explicit MemoryReadBuffer(std::span<u8> source) {
++        char* const begin = reinterpret_cast<char*>(source.data());
++        setg(begin, begin, begin + source.size());
++    }
++};
++
++} // namespace
++
+ std::vector<u8> System::SaveStateBuffer() const {
+-    std::ostringstream sstream{std::ios_base::binary};
++    constexpr std::size_t ExpectedSize = 320 * 1024 * 1024;
++    MemoryWriteBuffer raw{ExpectedSize};
+     // Serialize
+-    oarchive oa{sstream};
+-    oa&* this;
+-
+-    const std::string& str{sstream.str()};
+-    const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
+-    auto buffer = Common::Compression::CompressDataZSTDDefault(data);
++    {
++        oarchive oa{raw};
++        oa&* this;
++    }
+ 
+     CSTHeader header{};
+     header.filetype = header_magic_bytes;
+@@ -274,8 +332,12 @@ std::vector<u8> System::SaveStateBuffer() const {
+     std::memcpy(header.build_version.data(), build_version.c_str(),
+                 std::min(build_version.length(), sizeof(header.build_version) - 1));
+ 
+-    std::vector<u8> result((u8*)&header, (u8*)&header + sizeof(header));
+-    std::copy(buffer.begin(), buffer.end(), std::back_inserter(result));
++    // The system may close the app moments after asking for this
++    auto result = Common::Compression::CompressDataZSTDFast(
++        raw.Written(), {reinterpret_cast<const u8*>(&header), sizeof(header)});
++    if (result.empty()) {
++        throw std::runtime_error("Could not compress the save state");
++    }
+ 
+     return result;
+ }
+@@ -307,16 +369,18 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
+         return false;
+     }
+ 
+-    std::vector<u8> state(buffer.begin() + sizeof(CSTHeader), buffer.end());
+-    auto decompressed = Common::Compression::DecompressDataZSTD(state);
+-
+-    std::istringstream sstream{
+-        std::string{reinterpret_cast<char*>(decompressed.data()), decompressed.size()},
+-        std::ios_base::binary};
+-    decompressed.clear();
++    auto decompressed =
++        Common::Compression::DecompressDataZSTD(std::span<const u8>{buffer}.subspan(sizeof(header)));
++    if (decompressed.empty()) {
++        // The game that is running is thrown away as soon as the loading starts
++        LOG_ERROR(Core, "Save state is damaged");
++        return false;
++    }
++    buffer = {};
++    MemoryReadBuffer source{decompressed};
+ 
+     // Deserialize
+-    iarchive ia{sstream};
++    iarchive ia{source};
+     ia&* this;
+ 
+     return true;

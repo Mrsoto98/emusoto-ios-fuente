@@ -1,0 +1,1513 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d322e2b..fc00e1a 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -35,6 +35,7 @@ add_library(core STATIC
+     GBACartMotionPak.cpp
+     GPU.cpp
+     GPU_Soft.cpp
++    GPU_SoftHD.cpp
+     GPU2D.cpp
+     GPU2D_Soft.cpp
+     GPU3D.cpp
+diff --git a/src/GPU.cpp b/src/GPU.cpp
+index b695ee9..af38959 100644
+--- a/src/GPU.cpp
++++ b/src/GPU.cpp
+@@ -309,6 +309,7 @@ void GPU::DoSavestate(Savestate* file) noexcept
+     }
+ 
+     Rend->PostSavestate();
++    if (!file->Saving) Rend->StateLoaded();
+ }
+ 
+ 
+diff --git a/src/GPU.h b/src/GPU.h
+index b0e1faf..97db265 100644
+--- a/src/GPU.h
++++ b/src/GPU.h
+@@ -841,6 +841,7 @@ public:
+ 
+     virtual void PreSavestate() {}
+     virtual void PostSavestate() {}
++    virtual void StateLoaded() {}
+ 
+     virtual void SetRenderSettings(RendererSettings& settings) = 0;
+ 
+diff --git a/src/GPU2D_Soft.cpp b/src/GPU2D_Soft.cpp
+index 5adc545..b878d3c 100644
+--- a/src/GPU2D_Soft.cpp
++++ b/src/GPU2D_Soft.cpp
+@@ -42,7 +42,7 @@ void SoftRenderer2D::Reset()
+     NumSprites = 0;
+ }
+ 
+-u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
++u32 SoftRenderer2D::ColorComposite(const SoftRendererHD::BlendRegs& regs, u8 window, u32 val1, u32 val2)
+ {
+     u32 coloreffect = 0;
+     u32 eva, evb;
+@@ -50,7 +50,7 @@ u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
+     u32 flag1 = val1 >> 24;
+     u32 flag2 = val2 >> 24;
+ 
+-    u32 blendCnt = GPU2D.BlendCnt;
++    u32 blendCnt = regs.BlendCnt;
+ 
+     u32 target2;
+     if      (flag2 & 0x80) target2 = 0x1000;
+@@ -70,8 +70,8 @@ u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
+         }
+         else
+         {
+-            eva = GPU2D.EVA;
+-            evb = GPU2D.EVB;
++            eva = regs.EVA;
++            evb = regs.EVB;
+         }
+     }
+     else if ((flag1 & 0x40) && (blendCnt & target2))
+@@ -85,7 +85,7 @@ u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
+         if      (flag1 & 0x80) flag1 = 0x10;
+         else if (flag1 & 0x40) flag1 = 0x01;
+ 
+-        if ((blendCnt & flag1) && (WindowMask[i] & 0x20))
++        if ((blendCnt & flag1) && (window & 0x20))
+         {
+             coloreffect = (blendCnt >> 6) & 0x3;
+ 
+@@ -93,8 +93,8 @@ u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
+             {
+                 if (blendCnt & target2)
+                 {
+-                    eva = GPU2D.EVA;
+-                    evb = GPU2D.EVB;
++                    eva = regs.EVA;
++                    evb = regs.EVB;
+                 }
+                 else
+                     coloreffect = 0;
+@@ -106,8 +106,8 @@ u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
+     {
+         case 0: return val1;
+         case 1: return ColorBlend4(val1, val2, eva, evb);
+-        case 2: return ColorBrightnessUp(val1, GPU2D.EVY, 0x8);
+-        case 3: return ColorBrightnessDown(val1, GPU2D.EVY, 0x7);
++        case 2: return ColorBrightnessUp(val1, regs.EVY, 0x8);
++        case 3: return ColorBrightnessDown(val1, regs.EVY, 0x7);
+         case 4: return ColorBlend5(val1, val2);
+     }
+ 
+@@ -118,6 +118,8 @@ void SoftRenderer2D::DrawScanline(u32 line)
+ {
+     u32* dst = Parent.Output2D[GPU2D.Num];
+ 
++    HDLine = (GPU2D.Num == 0) ? Parent.GetHDLine(line) : nullptr;
++
+     if (!GPU2D.Enabled)
+     {
+         // if this 2D unit is disabled in POWCNT, the output is a fixed color
+@@ -321,7 +323,7 @@ void SoftRenderer2D::DrawScanline_BGOBJ(u32 line, u32* dst)
+ 
+         for (int i = 0; i < 256; i+=2)
+             *(u64*)&BGOBJLine[i] = backdrop;
+-        for (int i = 256; i < 512; i+=2)
++        for (int i = 256; i < 768; i+=2)
+             *(u64*)&BGOBJLine[i] = 0;
+     }
+ 
+@@ -348,12 +350,16 @@ void SoftRenderer2D::DrawScanline_BGOBJ(u32 line, u32* dst)
+     // color special effects
+     // can likely be optimized
+ 
++    if (HDLine)
++        SaveHDLine();
++
++    const SoftRendererHD::BlendRegs regs { GPU2D.BlendCnt, GPU2D.EVA, GPU2D.EVB, GPU2D.EVY };
+     for (int i = 0; i < 256; i++)
+     {
+         u32 val1 = BGOBJLine[i];
+         u32 val2 = BGOBJLine[256+i];
+ 
+-        dst[i] = ColorComposite(i, val1, val2);
++        dst[i] = ColorComposite(regs, WindowMask[i], val1, val2);
+     }
+ }
+ 
+@@ -364,12 +370,65 @@ void SoftRenderer2D::DrawPixel(u32* dst, u16 color, u32 flag)
+     u8 g = ((color & 0x03E0) >> 4) | ((color & 0x8000) >> 15);
+     u8 b = (color & 0x7C00) >> 9;
+ 
++    *(dst+512) = *(dst+256);
+     *(dst+256) = *dst;
+     *dst = r | (g << 8) | (b << 16) | flag;
+ }
+ 
++void SoftRenderer2D::SaveHDLine()
++{
++    HDLine->Compose = false;
++    for (int i = 0; i < 512; i++)
++    {
++        if (BGOBJLine[i] == SoftRendererHD::Placeholder3D)
++        {
++            HDLine->Compose = true;
++            break;
++        }
++    }
++
++    if (HDLine->Compose)
++    {
++        HDLine->Blend = { GPU2D.BlendCnt, GPU2D.EVA, GPU2D.EVB, GPU2D.EVY };
++        memcpy(HDLine->Stack, BGOBJLine, sizeof(BGOBJLine));
++        memcpy(HDLine->Window, WindowMask, sizeof(WindowMask));
++    }
++
++    // the native scanline is still needed: put the native 3D pixels in place
++    for (int i = 0; i < 256; i++)
++    {
++        const u32 c = Parent.Output3D[i];
++        const bool visible = (c >> 24) != 0;
++        if (BGOBJLine[i] == SoftRendererHD::Placeholder3D)
++        {
++            if (visible)
++                BGOBJLine[i] = c | 0x40000000;
++            else
++            {
++                BGOBJLine[i] = BGOBJLine[256+i];
++                BGOBJLine[256+i] = BGOBJLine[512+i];
++            }
++        }
++        else if (BGOBJLine[256+i] == SoftRendererHD::Placeholder3D)
++            BGOBJLine[256+i] = visible ? (c | 0x40000000) : BGOBJLine[512+i];
++    }
++}
++
+ void SoftRenderer2D::DrawBG_3D()
+ {
++    if (HDLine)
++    {
++        for (int i = 0; i < 256; i++)
++        {
++            if (!(WindowMask[i] & 0x01)) continue;
++
++            BGOBJLine[i+512] = BGOBJLine[i+256];
++            BGOBJLine[i+256] = BGOBJLine[i];
++            BGOBJLine[i] = SoftRendererHD::Placeholder3D;
++        }
++        return;
++    }
++
+     for (int i = 0; i < 256; i++)
+     {
+         u32 c = Parent.Output3D[i];
+diff --git a/src/GPU2D_Soft.h b/src/GPU2D_Soft.h
+index 548efe1..c0a37ae 100644
+--- a/src/GPU2D_Soft.h
++++ b/src/GPU2D_Soft.h
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include "GPU2D.h"
++#include "GPU_SoftHD.h"
+ 
+ namespace melonDS
+ {
+@@ -37,6 +38,8 @@ public:
+     void VBlank() override {}
+     void VBlankEnd() override {};
+ 
++    static u32 ColorComposite(const SoftRendererHD::BlendRegs& regs, u8 window, u32 val1, u32 val2);
++
+ private:
+     SoftRenderer& Parent;
+ 
+@@ -51,7 +54,7 @@ private:
+         OBJ_Mosaic = (1<<20),
+     };
+ 
+-    alignas(8) u32 BGOBJLine[256*2];
++    alignas(8) u32 BGOBJLine[256*3];
+ 
+     alignas(8) u8 WindowMask[256];
+ 
+@@ -77,7 +80,9 @@ private:
+         return table;
+     }();
+ 
+-    u32 ColorComposite(int i, u32 val1, u32 val2) const;
++    // where to leave the layers of the current scanline for the upscaled 3D, if it's on
++    SoftRendererHD::Line* HDLine = nullptr;
++    void SaveHDLine();
+ 
+     template<u32 bgmode> void DrawScanlineBGMode(u32 line);
+     void DrawScanlineBGMode6(u32 line);
+diff --git a/src/GPU3D_Soft.cpp b/src/GPU3D_Soft.cpp
+index e620270..723169c 100644
+--- a/src/GPU3D_Soft.cpp
++++ b/src/GPU3D_Soft.cpp
+@@ -1751,7 +1751,12 @@ void SoftRenderer3D::RenderFrame()
+     bool textureChanged = GPU.MakeVRAMFlat_TextureCoherent(textureDirty);
+     bool texPalChanged = GPU.MakeVRAMFlat_TexPalCoherent(texPalDirty);
+ 
+-    FrameIdentical = !(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical;
++    RenderFrame(textureChanged || texPalChanged);
++}
++
++void SoftRenderer3D::RenderFrame(bool texturesChanged)
++{
++    FrameIdentical = !texturesChanged && GPU3D.RenderFrameIdentical;
+ 
+     if (RenderThreadRunning.load(std::memory_order_relaxed))
+     {
+diff --git a/src/GPU3D_Soft.h b/src/GPU3D_Soft.h
+index f6034f2..ec21280 100644
+--- a/src/GPU3D_Soft.h
++++ b/src/GPU3D_Soft.h
+@@ -42,6 +42,10 @@ public:
+     void FinishRendering() override;
+     void RestartFrame() override;
+ 
++    // for when the texture memory was already brought up to date
++    void RenderFrame(bool texturesChanged);
++    [[nodiscard]] bool IsFrameIdentical() const noexcept { return FrameIdentical; }
++
+     u32* GetLine(int line) override;
+ 
+     void SetupRenderThread();
+diff --git a/src/GPU_Soft.cpp b/src/GPU_Soft.cpp
+index 861c1a6..4f9a625 100644
+--- a/src/GPU_Soft.cpp
++++ b/src/GPU_Soft.cpp
+@@ -57,6 +57,7 @@ void SoftRenderer::Reset()
+     Rend2D_A->Reset();
+     Rend2D_B->Reset();
+     Rend3D->Reset();
++    if (HD) HD->Reset();
+ }
+ 
+ void SoftRenderer::Stop()
+@@ -89,6 +90,69 @@ void SoftRenderer::SetRenderSettings(RendererSettings& settings)
+ {
+     auto rend3d = dynamic_cast<SoftRenderer3D*>(Rend3D.get());
+     rend3d->SetThreaded(settings.Threaded);
++
++    int scale = std::clamp(settings.ScaleFactor, 1, SoftRendererHD::MaxScale);
++    if (scale != (HD ? HD->GetScale() : 1))
++    {
++        HD.reset();
++        if (scale > 1)
++        {
++            HD = std::make_unique<SoftRendererHD>(GPU, scale);
++            HD->Reset();
++        }
++    }
++}
++
++void SoftRenderer::Start3DRendering()
++{
++    if (!HD)
++    {
++        Renderer::Start3DRendering();
++        return;
++    }
++
++    auto rend3d = static_cast<SoftRenderer3D*>(Rend3D.get());
++    rend3d->RenderFrame(HD->UpdateTextures());
++    HD->Start(rend3d->IsFrameIdentical());
++}
++
++void SoftRenderer::Finish3DRendering()
++{
++    Renderer::Finish3DRendering();
++    if (HD) HD->FinishRaster();
++}
++
++void SoftRenderer::VBlank()
++{
++    if (!HD) return;
++
++    // games that draw 3D on both screens do one each frame, and show a capture of the other.
++    // captures are at the native resolution: if the 3D wasn't too, both screens would flicker
++    if (GPU.CaptureEnable && GPU.ScreenSwap != LastScreenSwap)
++        NativeFrames = 4;
++    else if (NativeFrames > 0)
++        NativeFrames--;
++    LastScreenSwap = GPU.ScreenSwap;
++
++    HD->Compose(Framebuffer[BackBuffer][0], Framebuffer[BackBuffer][1], BackBuffer, NativeFrames > 0);
++}
++
++void SoftRenderer::SwapBuffers()
++{
++    if (HD) HD->Finish();
++    Renderer::SwapBuffers();
++}
++
++void SoftRenderer::StateLoaded()
++{
++    if (HD) HD->Discard();
++}
++
++const u32* SoftRenderer::GetHDFramebuffer(int& scale) const
++{
++    if (!HD) return nullptr;
++    scale = HD->GetScale();
++    return HD->GetFrame(BackBuffer ^ 1);
+ }
+ 
+ 
+@@ -118,6 +182,18 @@ void SoftRenderer::DrawScanline(u32 line)
+         Rend2D_A->DrawScanline(line);
+         Rend2D_B->DrawScanline(line);
+ 
++        if (HD)
++        {
++            auto& hdline = HD->GetLine(dstoffset / 256);
++            // the scanline was drawn based on VCOUNT, but it goes where it's displayed
++            if (dstoffset / 256 != line) hdline.Compose = false;
++            else if (!GPU.ScreensEnabled || ((GPU.GPU2D_A.DispCnt >> 16) & 0x3) != 1) hdline.Compose = false;
++            hdline.Screen = GPU.ScreenSwap ? 0 : 1;
++            hdline.Line3D = line;
++            hdline.XPos = GPU.GPU3D.GetRenderXPos();
++            hdline.MasterBrightness = GPU.MasterBrightnessA;
++        }
++
+         // draw the final screen output
+         DrawScanlineA(line, dstA);
+         DrawScanlineB(line, dstB);
+diff --git a/src/GPU_Soft.h b/src/GPU_Soft.h
+index d6396af..23b1b1c 100644
+--- a/src/GPU_Soft.h
++++ b/src/GPU_Soft.h
+@@ -22,6 +22,7 @@
+ #include "GPU.h"
+ #include "GPU2D_Soft.h"
+ #include "GPU3D_Soft.h"
++#include "GPU_SoftHD.h"
+ 
+ namespace melonDS
+ {
+@@ -43,7 +44,11 @@ public:
+     void DrawScanline(u32 line) override;
+     void DrawSprites(u32 line) override;
+ 
+-    void VBlank() override {};
++    void Start3DRendering() override;
++    void Finish3DRendering() override;
++    void VBlank() override;
++    void SwapBuffers() override;
++    void StateLoaded() override;
+     void VBlankEnd() override {};
+ 
+     void AllocCapture(u32 bank, u32 start, u32 len) override {};
+@@ -51,12 +56,23 @@ public:
+ 
+     bool GetFramebuffers(void** top, void** bottom) override;
+ 
++    // with a scale factor above 1: both screens in one image, the top one first.
++    // returns nullptr if there is no upscaling. the native framebuffers are always available
++    const u32* GetHDFramebuffer(int& scale) const;
++
+ private:
+     friend class SoftRenderer2D;
+     friend class SoftRenderer3D;
+ 
+     u32* Framebuffer[2][2];
+ 
++    // only when upscaling
++    std::unique_ptr<SoftRendererHD> HD;
++    bool LastScreenSwap = false;
++    int NativeFrames = 0;
++
++    SoftRendererHD::Line* GetHDLine(u32 line) { return HD ? &HD->GetLine(line) : nullptr; }
++
+     u32* Output3D;
+     alignas(8) u32 Output2D[2][256];
+ 
+diff --git a/src/GPU_SoftHD.cpp b/src/GPU_SoftHD.cpp
+new file mode 100644
+index 0000000..a92a288
+--- /dev/null
++++ b/src/GPU_SoftHD.cpp
+@@ -0,0 +1,862 @@
++/*
++    This file is part of melonDS, with the emusoto changes.
++
++    melonDS is free software: you can redistribute it and/or modify it under
++    the terms of the GNU General Public License as published by the Free
++    Software Foundation, either version 3 of the License, or (at your option)
++    any later version.
++
++    melonDS is distributed in the hope that it will be useful, but WITHOUT ANY
++    WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++    FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License along
++    with melonDS. If not, see http://www.gnu.org/licenses/.
++*/
++
++#include "GPU_SoftHD.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
++
++#include "GPU2D_Soft.h"
++#include "GPU_ColorOp.h"
++
++namespace melonDS
++{
++
++namespace
++{
++
++// pieces of 8 native scanlines
++constexpr int NumBands = 24;
++constexpr int BandLines = 192 / NumBands;
++
++inline u32 ExpandRGB5(u32 color)
++{
++    u32 r = (color << 1) & 0x3E; if (r) r++;
++    u32 g = (color >> 4) & 0x3E; if (g) g++;
++    u32 b = (color >> 9) & 0x3E; if (b) b++;
++    return r | (g << 8) | (b << 16);
++}
++
++inline s32 WrapCoord(s32 v, s32 size, bool repeat, bool mirror)
++{
++    if (repeat)
++    {
++        if (mirror && (v & size)) return (size-1) - (v & (size-1));
++        return v & (size-1);
++    }
++    return std::clamp(v, 0, size-1);
++}
++
++// 6-bit RGB to 8-bit BGRA, same as SoftRenderer::ExpandColor
++inline u32 ExpandPixel(u32 c)
++{
++    u32 r = (c << 18) & 0xFC0000;
++    u32 g = (c << 2) & 0xFC00;
++    u32 b = (c >> 14) & 0xFC;
++    c = r | g | b;
++    return c | ((c & 0xC0C0C0) >> 6) | 0xFF000000;
++}
++
++inline u32 MasterBrightness(u16 regval, u32 color)
++{
++    u32 factor = std::min(regval & 0x1F, 16);
++    switch (regval >> 14)
++    {
++    case 1: return ColorBrightnessUp(color, factor, 0x0);
++    case 2: return ColorBrightnessDown(color, factor, 0xF);
++    default: return color;
++    }
++}
++
++}
++
++void SoftRendererHD::TextureLoader::UploadTexture(Texture* handle, u32 width, u32 height, u32 layer, u32* data)
++{
++    auto& dst = handle->Layers[layer];
++    if (!dst) dst = std::make_unique<u32[]>(width*height);
++    memcpy(dst.get(), data, width*height*4);
++}
++
++SoftRendererHD::SoftRendererHD(melonDS::GPU& gpu, int scale)
++    : GPU(gpu), Scale(scale), Width(256*scale), Height(192*scale),
++      Textures(gpu, TextureLoader()),
++      Polys(2048),
++      Color(Width*Height), Depth(Width*Height), Attr(Width*Height),
++      Bands(NumBands), Lines(192)
++{
++    for (auto& frame : Frames) frame.resize(Width * Height * 2);
++    for (int i = 0; i < NumBands; i++)
++    {
++        Band& band = Bands[i];
++        band.YStart = i * BandLines * Scale;
++        band.YEnd = band.YStart + BandLines * Scale;
++        band.Stencil.resize(Width * (band.YEnd - band.YStart));
++        band.PrevIsShadowMask.resize(band.YEnd - band.YStart);
++    }
++    StartThreads();
++}
++
++SoftRendererHD::~SoftRendererHD()
++{
++    Wait();
++    {
++        std::lock_guard lock(Lock);
++        Quit = true;
++    }
++    WorkReady.notify_all();
++    for (auto& t : Threads) t.join();
++    Textures.Reset();
++}
++
++void SoftRendererHD::Reset()
++{
++    Discard();
++    Textures.Reset();
++    for (auto& frame : Frames) std::fill(frame.begin(), frame.end(), 0xFF000000);
++}
++
++void SoftRendererHD::Discard()
++{
++    Wait();
++    Valid = false;
++}
++
++// threads
++
++void SoftRendererHD::StartThreads()
++{
++    // the emulated CPUs and the native renderer have a thread each
++    int num = std::clamp((int)std::thread::hardware_concurrency() - 2, 1, 4);
++    for (int i = 0; i < num; i++) Threads.emplace_back([this] { ThreadFunc(); });
++}
++
++void SoftRendererHD::ThreadFunc()
++{
++#ifdef __APPLE__
++    // without this, iOS may leave these threads for when there's nothing better to do
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    pthread_setname_np("melonDS HD");
++#endif
++    std::unique_lock lock(Lock);
++    for (;;)
++    {
++        while (RunPiece(lock));
++        if (Quit) return;
++        WorkReady.wait(lock);
++    }
++}
++
++bool SoftRendererHD::RunPiece(std::unique_lock<std::mutex>& lock)
++{
++    if (CurStage >= Stages.size() || NextPiece >= Stages[CurStage].Count) return false;
++
++    Stage& stage = Stages[CurStage];
++    int piece = NextPiece++;
++    lock.unlock();
++    stage.Run(piece);
++    lock.lock();
++
++    if (--PiecesLeft == 0)
++    {
++        CurStage++;
++        NextPiece = 0;
++        if (CurStage < Stages.size())
++        {
++            PiecesLeft = Stages[CurStage].Count;
++            WorkReady.notify_all();
++        }
++        // whoever is waiting can also give a hand with the new stage
++        WorkDone.notify_all();
++    }
++    return true;
++}
++
++void SoftRendererHD::Launch(std::vector<Stage> stages)
++{
++    Wait();
++    {
++        std::lock_guard lock(Lock);
++        Stages = std::move(stages);
++        CurStage = 0;
++        NextPiece = 0;
++        PiecesLeft = Stages[0].Count;
++    }
++    WorkReady.notify_all();
++}
++
++void SoftRendererHD::Wait()
++{
++    std::unique_lock lock(Lock);
++    while (CurStage < Stages.size())
++    {
++        if (!RunPiece(lock) && CurStage < Stages.size() && NextPiece >= Stages[CurStage].Count)
++            WorkDone.wait(lock);
++    }
++}
++
++// 3D
++
++bool SoftRendererHD::UpdateTextures()
++{
++    u8 clearDirty;
++    return Textures.Update(clearDirty);
++}
++
++void SoftRendererHD::SetupPolygon(Poly& p, const Polygon& polygon)
++{
++    const u32 polyalpha = (polygon.Attr >> 16) & 0x1F;
++    p.Attr = (polygon.Attr & 0x3F008000) | (polygon.FacingView ? 0 : (1<<4));
++    p.BlendMode = (polygon.Attr >> 4) & 0x3;
++    p.Wireframe = polyalpha == 0;
++    p.Alpha = polyalpha;
++    p.WBuffer = polygon.WBuffer;
++    p.ShadowMask = polygon.IsShadowMask;
++    p.Shadow = polygon.IsShadow;
++    p.TranslucentDepth = polygon.Attr & (1<<11);
++    if (polygon.Attr & (1<<14))  p.DepthMode = polygon.WBuffer ? 3 : 2;
++    else if (polygon.FacingView) p.DepthMode = 1;
++    else                         p.DepthMode = 0;
++
++    p.Tex = nullptr;
++    p.TexParam = polygon.TexParam;
++    if ((R.DispCnt & (1<<0)) && ((polygon.TexParam >> 26) & 0x7) && !p.ShadowMask)
++    {
++        Texture* handle;
++        u32 layer;
++        u32* variant;
++        Textures.GetTexture(polygon.TexParam, polygon.TexPalette, handle, layer, variant);
++        p.Tex = handle->Layers[layer].get();
++        p.TexWidth = TextureWidth(polygon.TexParam);
++        p.TexHeight = TextureHeight(polygon.TexParam);
++    }
++
++    const s32 w0 = polygon.Vertices[0]->Position[3];
++    const s32* c0 = polygon.Vertices[0]->FinalColor;
++    p.Affine = true;
++    p.FlatColor = true;
++    for (u32 i = 1; i < polygon.NumVertices; i++)
++    {
++        const Vertex& v = *polygon.Vertices[i];
++        if (v.Position[3] != w0) p.Affine = false;
++        if (memcmp(v.FinalColor, c0, sizeof(v.FinalColor))) p.FlatColor = false;
++    }
++
++    auto setup = [&](Vert& out, u32 i)
++    {
++        const Vertex& v = *polygon.Vertices[i];
++        const float iw = p.Affine ? 1.0f : 65536.0f / (float)v.Position[3];
++        out.X = v.HiresPosition[0] * Scale * (1.0f/16);
++        out.Y = v.HiresPosition[1] * Scale * (1.0f/16);
++        out.A[AttrZ] = (float)polygon.FinalZ[i] * (p.WBuffer ? iw : 1.0f);
++        out.A[AttrIW] = iw;
++        out.A[AttrS] = v.TexCoords[0] * iw;
++        out.A[AttrT] = v.TexCoords[1] * iw;
++        out.A[AttrR] = v.FinalColor[0] * iw;
++        out.A[AttrG] = v.FinalColor[1] * iw;
++        out.A[AttrB] = v.FinalColor[2] * iw;
++    };
++
++    if (polygon.Type == 1)
++    {
++        // a line: it gets the thickness of a native pixel
++        u32 other = 0;
++        for (u32 i = 1; i < polygon.NumVertices && !other; i++)
++        {
++            if (memcmp(polygon.Vertices[i]->FinalPosition, polygon.Vertices[0]->FinalPosition, sizeof(Vertex::FinalPosition)))
++                other = i;
++        }
++        Vert a, b;
++        setup(a, 0);
++        setup(b, other);
++        float dx = b.X - a.X, dy = b.Y - a.Y;
++        float len = std::sqrt(dx*dx + dy*dy);
++        if (len < 0.5f) { dx = 1; dy = 0; len = 1; a.X -= Scale * 0.5f; b.X += Scale * 0.5f; }
++        const float ox = -dy / len * Scale * 0.5f, oy = dx / len * Scale * 0.5f;
++        // vertices are at the top left corner of the native pixel they light up
++        const float half = Scale * 0.5f;
++        a.X += half; a.Y += half; b.X += half; b.Y += half;
++        p.V[0] = a; p.V[0].X += ox; p.V[0].Y += oy;
++        p.V[1] = b; p.V[1].X += ox; p.V[1].Y += oy;
++        p.V[2] = b; p.V[2].X -= ox; p.V[2].Y -= oy;
++        p.V[3] = a; p.V[3].X -= ox; p.V[3].Y -= oy;
++        p.NumVerts = 4;
++    }
++    else
++    {
++        p.NumVerts = polygon.NumVertices;
++        for (int i = 0; i < p.NumVerts; i++) setup(p.V[i], i);
++    }
++
++    float ymin = p.V[0].Y, ymax = p.V[0].Y;
++    for (int i = 1; i < p.NumVerts; i++)
++    {
++        ymin = std::min(ymin, p.V[i].Y);
++        ymax = std::max(ymax, p.V[i].Y);
++    }
++    // pixels are drawn when their center is inside
++    p.YStart = std::max((int)std::ceil(ymin - 0.5f), 0);
++    p.YEnd = std::min((int)std::ceil(ymax - 0.5f), Height);
++}
++
++void SoftRendererHD::Start(bool identical)
++{
++    Wait();
++    // nothing changed since the last frame: what is in the buffers is still good
++    if (identical && Valid) return;
++
++    const GPU3D& gpu3D = GPU.GPU3D;
++    R.DispCnt = gpu3D.RenderDispCnt;
++    R.AlphaRef = gpu3D.RenderAlphaRef;
++    for (int i = 0; i < 32; i++) R.Toon[i] = ExpandRGB5(gpu3D.RenderToonTable[i]);
++    for (int i = 0; i < 8; i++) R.Edge[i] = ExpandRGB5(gpu3D.RenderEdgeTable[i]);
++    R.FogColor = ExpandRGB5(gpu3D.RenderFogColor) | (((gpu3D.RenderFogColor >> 16) & 0x1F) << 24);
++    R.FogOffset = gpu3D.RenderFogOffset;
++    R.FogShift = gpu3D.RenderFogShift;
++    std::copy_n(gpu3D.RenderFogDensityTable, 34, R.FogDensity.begin());
++    R.ClearColor = ExpandRGB5(gpu3D.RenderClearAttr1) | (((gpu3D.RenderClearAttr1 >> 16) & 0x1F) << 24);
++    R.ClearDepth = ((gpu3D.RenderClearAttr2 & 0x7FFF) * 0x200) + 0x1FF;
++    R.ClearAttr = gpu3D.RenderClearAttr1 & 0x3F008000;
++    R.ClearBitmap = R.DispCnt & (1<<14);
++
++    if (R.ClearBitmap)
++    {
++        BitmapColor.resize(256*192);
++        BitmapDepth.resize(256*192);
++        BitmapAttr.resize(256*192);
++        const u32 polyid = gpu3D.RenderClearAttr1 & 0x3F000000;
++        u8 yoff = (gpu3D.RenderClearAttr2 >> 24) & 0xFF;
++        for (int y = 0; y < 192; y++, yoff++)
++        {
++            u8 xoff = (gpu3D.RenderClearAttr2 >> 16) & 0xFF;
++            for (int x = 0; x < 256; x++, xoff++)
++            {
++                u16 val2 = GPU.ReadVRAMFlat_Texture<u16>(0x40000 + (yoff << 9) + (xoff << 1));
++                u16 val3 = GPU.ReadVRAMFlat_Texture<u16>(0x60000 + (yoff << 9) + (xoff << 1));
++                BitmapColor[y*256 + x] = ExpandRGB5(val2) | ((val2 & 0x8000) ? 0x1F000000 : 0);
++                BitmapDepth[y*256 + x] = ((val3 & 0x7FFF) * 0x200) + 0x1FF;
++                BitmapAttr[y*256 + x] = polyid | (val3 & 0x8000);
++            }
++        }
++    }
++
++    NumPolys = 0;
++    for (u32 i = 0; i < gpu3D.RenderNumPolygons; i++)
++    {
++        const Polygon& polygon = *gpu3D.RenderPolygonRAM[i];
++        if (polygon.Degenerate) continue;
++        Poly& p = Polys[NumPolys];
++        SetupPolygon(p, polygon);
++        if (p.YStart < p.YEnd) NumPolys++;
++    }
++
++    Valid = true;
++    Launch({
++        { NumBands, [this](int i)
++            {
++                Band& band = Bands[i];
++                ClearRows(band.YStart, band.YEnd);
++                std::fill(band.PrevIsShadowMask.begin(), band.PrevIsShadowMask.end(), 0);
++                for (int j = 0; j < NumPolys; j++)
++                {
++                    const Poly& p = Polys[j];
++                    if (p.YStart < band.YEnd && p.YEnd > band.YStart) DrawPolygon(band, p);
++                }
++            } },
++        { NumBands, [this](int i) { FinalRows(Bands[i].YStart, Bands[i].YEnd); } },
++    });
++}
++
++void SoftRendererHD::FinishRaster()
++{
++    Wait();
++}
++
++void SoftRendererHD::ClearRows(int y0, int y1)
++{
++    if (!R.ClearBitmap)
++    {
++        std::fill(Color.begin() + y0*Width, Color.begin() + y1*Width, R.ClearColor);
++        std::fill(Depth.begin() + y0*Width, Depth.begin() + y1*Width, R.ClearDepth);
++        std::fill(Attr.begin() + y0*Width, Attr.begin() + y1*Width, R.ClearAttr);
++        return;
++    }
++
++    for (int y = y0; y < y1; y++)
++    {
++        const int src = (y / Scale) * 256;
++        for (int x = 0; x < Width; x++)
++        {
++            Color[y*Width + x] = BitmapColor[src + x/Scale];
++            Depth[y*Width + x] = BitmapDepth[src + x/Scale];
++            Attr[y*Width + x] = BitmapAttr[src + x/Scale];
++        }
++    }
++}
++
++void SoftRendererHD::DrawPolygon(Band& band, const Poly& p)
++{
++    const int y0 = std::max(p.YStart, band.YStart);
++    const int y1 = std::min(p.YEnd, band.YEnd);
++
++    for (int y = y0; y < y1; y++)
++    {
++        const float yc = y + 0.5f;
++
++        // find the leftmost and rightmost edges
++        float xl = 0, xr = 0, fl = 0, fr = 0, slopel = 0, sloper = 0;
++        const Vert *l0 = nullptr, *l1 = nullptr, *r0 = nullptr, *r1 = nullptr;
++        for (int i = 0; i < p.NumVerts; i++)
++        {
++            const Vert* a = &p.V[i];
++            const Vert* b = &p.V[i+1 < p.NumVerts ? i+1 : 0];
++            if ((a->Y <= yc) == (b->Y <= yc)) continue;
++            // always from top to bottom, so that two polygons sharing an edge get the same result
++            if (a->Y > b->Y) std::swap(a, b);
++            const float f = (yc - a->Y) / (b->Y - a->Y);
++            const float slope = (b->X - a->X) / (b->Y - a->Y);
++            const float x = a->X + (yc - a->Y) * slope;
++            if (!l0 || x < xl) { xl = x; fl = f; l0 = a; l1 = b; slopel = slope; }
++            if (!r0 || x > xr) { xr = x; fr = f; r0 = a; r1 = b; sloper = slope; }
++        }
++        if (!l0) continue;
++
++        const int x0 = std::max((int)std::ceil(xl - 0.5f), 0);
++        const int x1 = std::min((int)std::ceil(xr - 0.5f), Width);
++        if (x0 >= x1) continue;
++
++        float a[NumAttrs], da[NumAttrs];
++        const float len = 1.0f / (xr - xl);
++        const float dist = x0 + 0.5f - xl;
++        for (int i = 0; i < NumAttrs; i++)
++        {
++            const float al = l0->A[i] + (l1->A[i] - l0->A[i]) * fl;
++            const float ar = r0->A[i] + (r1->A[i] - r0->A[i]) * fr;
++            da[i] = (ar - al) * len;
++            a[i] = al + da[i] * dist;
++        }
++
++        auto span = [&](int from, int to, u32 edge)
++        {
++            if (from >= to) return;
++            float start[NumAttrs];
++            for (int i = 0; i < NumAttrs; i++) start[i] = a[i] + da[i] * (from - x0);
++            if (p.Affine) DrawSpan<true>(band, p, y, from, to, edge, start, da);
++            else          DrawSpan<false>(band, p, y, from, to, edge, start, da);
++        };
++
++        if (p.ShadowMask)
++        {
++            u8& prev = band.PrevIsShadowMask[y - band.YStart];
++            if (!prev) memset(&band.Stencil[(y - band.YStart) * Width], 0, Width);
++            prev = 1;
++        }
++        else
++            band.PrevIsShadowMask[y - band.YStart] = 0;
++
++        // the border has to be told apart for wireframes and for edge marking
++        const bool outline = R.DispCnt & (1<<5);
++        const int border = p.Wireframe ? Scale : (Scale + 1) / 2;
++        if (!p.Wireframe && !outline)
++            span(x0, x1, 0);
++        else if (y < p.YStart + border || y >= p.YEnd - border)
++            span(x0, x1, AttrEdge);
++        else
++        {
++            const int left = std::min(x0 + (int)std::ceil(border * std::max(1.0f, std::fabs(slopel))), x1);
++            const int right = std::max(x1 - (int)std::ceil(border * std::max(1.0f, std::fabs(sloper))), left);
++            span(x0, left, AttrEdge);
++            if (!p.Wireframe) span(left, right, 0);
++            span(right, x1, AttrEdge);
++        }
++    }
++}
++
++template<bool Affine>
++void SoftRendererHD::DrawSpan(Band& band, const Poly& p, int y, int x0, int x1, u32 edge, const float* a, const float* da)
++{
++    constexpr int Chunk = 16;
++    alignas(16) s32 zbuf[Chunk], sbuf[Chunk], tbuf[Chunk], rbuf[Chunk], gbuf[Chunk], bbuf[Chunk];
++    alignas(16) float wbuf[Chunk];
++    alignas(16) u32 pass[Chunk];
++
++    u32* const color = &Color[y*Width];
++    u32* const depth = &Depth[y*Width];
++    u32* const attr = &Attr[y*Width];
++    u8* const stencil = &band.Stencil[(y - band.YStart) * Width];
++
++    const s32 depthRange = (p.DepthMode == 2) ? 0x200 : 0xFF;
++
++    // when affine, 1/W is 1 for the whole polygon
++    const s32 flatR = std::clamp((s32)(p.V[0].A[AttrR] / p.V[0].A[AttrIW] + 0.5f), 0, 511) >> 3;
++    const s32 flatG = std::clamp((s32)(p.V[0].A[AttrG] / p.V[0].A[AttrIW] + 0.5f), 0, 511) >> 3;
++    const s32 flatB = std::clamp((s32)(p.V[0].A[AttrB] / p.V[0].A[AttrIW] + 0.5f), 0, 511) >> 3;
++
++    for (int base = x0; base < x1; base += Chunk)
++    {
++        const int n = std::min(Chunk, x1 - base);
++        const float off = (float)(base - x0);
++
++        if constexpr (!Affine)
++        {
++            const float iw = a[AttrIW] + da[AttrIW] * off;
++            for (int i = 0; i < Chunk; i++) wbuf[i] = 1.0f / (iw + da[AttrIW] * (float)i);
++        }
++
++        // depth first: most of the pixels that aren't drawn are discarded here
++        {
++            const float z = a[AttrZ] + da[AttrZ] * off;
++            if (!Affine && p.WBuffer)
++                for (int i = 0; i < Chunk; i++) zbuf[i] = (s32)((z + da[AttrZ] * (float)i) * wbuf[i]);
++            else
++                for (int i = 0; i < Chunk; i++) zbuf[i] = (s32)(z + da[AttrZ] * (float)i);
++        }
++
++        const u32* dst = &depth[base];
++        const u32* dstattr = &attr[base];
++        u32 any = 0;
++        switch (p.DepthMode)
++        {
++        case 0:
++            for (int i = 0; i < n; i++) { pass[i] = zbuf[i] < (s32)dst[i]; any |= pass[i]; }
++            break;
++        case 1:
++            for (int i = 0; i < n; i++)
++            {
++                // "less or equal" over the opaque back faces
++                u32 back = (dstattr[i] & 0x00400010) == 0x00000010;
++                pass[i] = zbuf[i] < (s32)(dst[i] + back);
++                any |= pass[i];
++            }
++            break;
++        default:
++            for (int i = 0; i < n; i++)
++            {
++                pass[i] = (u32)((s32)dst[i] - zbuf[i] + depthRange) <= (u32)(depthRange * 2);
++                any |= pass[i];
++            }
++            break;
++        }
++
++        if (p.ShadowMask)
++        {
++            // shadow masks aren't drawn: they mark where the depth test fails
++            if (!p.Wireframe && p.Alpha <= R.AlphaRef) return;
++            for (int i = 0; i < n; i++)
++                if (!pass[i]) stencil[base + i] = 1;
++            continue;
++        }
++
++        if (!any) continue;
++
++        if (p.Tex)
++        {
++            const float s = a[AttrS] + da[AttrS] * off, t = a[AttrT] + da[AttrT] * off;
++            if constexpr (Affine)
++            {
++                for (int i = 0; i < Chunk; i++) sbuf[i] = (s32)std::floor(s + da[AttrS] * (float)i) >> 4;
++                for (int i = 0; i < Chunk; i++) tbuf[i] = (s32)std::floor(t + da[AttrT] * (float)i) >> 4;
++            }
++            else
++            {
++                for (int i = 0; i < Chunk; i++) sbuf[i] = (s32)std::floor((s + da[AttrS] * (float)i) * wbuf[i]) >> 4;
++                for (int i = 0; i < Chunk; i++) tbuf[i] = (s32)std::floor((t + da[AttrT] * (float)i) * wbuf[i]) >> 4;
++            }
++        }
++
++        if (!p.FlatColor)
++        {
++            auto channel = [&](int which, s32* out)
++            {
++                const float c = a[which] + da[which] * off;
++                for (int i = 0; i < Chunk; i++)
++                {
++                    float v = c + da[which] * (float)i;
++                    if constexpr (!Affine) v *= wbuf[i];
++                    out[i] = ((s32)std::min(std::max(v, 0.0f), 511.0f) >> 3) & 0x3F;
++                }
++            };
++            channel(AttrR, rbuf);
++            channel(AttrG, gbuf);
++            channel(AttrB, bbuf);
++        }
++
++        for (int i = 0; i < n; i++)
++        {
++            if (!pass[i]) continue;
++            const int x = base + i;
++            if (p.Shadow && !stencil[x]) continue;
++
++            const u32 c = p.FlatColor ? ShadePixel(p, flatR, flatG, flatB, sbuf[i], tbuf[i])
++                                      : ShadePixel(p, rbuf[i], gbuf[i], bbuf[i], sbuf[i], tbuf[i]);
++            const u32 alpha = c >> 24;
++            if (alpha <= R.AlphaRef) continue;
++
++            if (alpha == 31)
++            {
++                color[x] = c;
++                depth[x] = zbuf[i];
++                attr[x] = p.Attr | edge;
++            }
++            else
++                PlotTranslucent(y*Width + x, c, zbuf[i], p);
++        }
++    }
++}
++
++// same as SoftRenderer3D::RenderPixel, with the textures already decoded
++inline u32 SoftRendererHD::ShadePixel(const Poly& p, u32 vr, u32 vg, u32 vb, s32 s, s32 t) const
++{
++    const bool highlight = R.DispCnt & (1<<1);
++    const u32 toon = R.Toon[vr >> 1];
++    if (p.BlendMode == 2)
++    {
++        if (highlight)
++        {
++            vg = vr;
++            vb = vr;
++        }
++        else
++        {
++            vr = toon & 0x3F;
++            vg = (toon >> 8) & 0x3F;
++            vb = (toon >> 16) & 0x3F;
++        }
++    }
++
++    u32 r = vr, g = vg, b = vb, a = p.Alpha;
++    if (p.Tex)
++    {
++        const u32 param = p.TexParam;
++        s = WrapCoord(s, p.TexWidth, param & (1<<16), param & (1<<18));
++        t = WrapCoord(t, p.TexHeight, param & (1<<17), param & (1<<19));
++        const u32 texel = p.Tex[t * p.TexWidth + s];
++        const u32 tr = texel & 0x3F, tg = (texel >> 8) & 0x3F, tb = (texel >> 16) & 0x3F, ta = texel >> 24;
++
++        if (p.BlendMode & 0x1)
++        {
++            // decal
++            if (ta == 31)
++            {
++                r = tr;
++                g = tg;
++                b = tb;
++            }
++            else if (ta != 0)
++            {
++                r = ((tr * ta) + (vr * (31-ta))) >> 5;
++                g = ((tg * ta) + (vg * (31-ta))) >> 5;
++                b = ((tb * ta) + (vb * (31-ta))) >> 5;
++            }
++        }
++        else
++        {
++            // modulate
++            r = ((tr+1) * (vr+1) - 1) >> 6;
++            g = ((tg+1) * (vg+1) - 1) >> 6;
++            b = ((tb+1) * (vb+1) - 1) >> 6;
++            a = ((ta+1) * (p.Alpha+1) - 1) >> 5;
++        }
++    }
++
++    if (p.BlendMode == 2 && highlight)
++    {
++        r = std::min(r + (toon & 0x3F), 63u);
++        g = std::min(g + ((toon >> 8) & 0x3F), 63u);
++        b = std::min(b + ((toon >> 16) & 0x3F), 63u);
++    }
++
++    if (p.Wireframe) a = 31;
++    return r | (g << 8) | (b << 16) | (a << 24);
++}
++
++void SoftRendererHD::PlotTranslucent(u32 addr, u32 color, s32 z, const Poly& p)
++{
++    const u32 dstattr = Attr[addr];
++    u32 attr = (p.Attr & 0xE0F0) | ((p.Attr >> 8) & 0xFF0000) | (1<<22) | (dstattr & 0xFF001F0F);
++
++    if (p.Shadow && !(dstattr & (1<<22)))
++    {
++        // for shadows, opaque pixels are also checked
++        if ((dstattr & 0x3F000000) == (p.Attr & 0x3F000000)) return;
++    }
++    else if ((dstattr & 0x007F0000) == (attr & 0x007F0000))
++        return;
++
++    if (!(dstattr & (1<<15))) attr &= ~(1<<15);
++
++    const u32 dst = Color[addr];
++    const u32 dstalpha = dst >> 24;
++    const u32 alpha = color >> 24;
++    if (dstalpha != 0)
++    {
++        u32 r = color & 0x3F, g = (color >> 8) & 0x3F, b = (color >> 16) & 0x3F;
++        if (R.DispCnt & (1<<3))
++        {
++            r = ((r * (alpha+1)) + ((dst & 0x3F) * (31-alpha))) >> 5;
++            g = ((g * (alpha+1)) + (((dst >> 8) & 0x3F) * (31-alpha))) >> 5;
++            b = ((b * (alpha+1)) + (((dst >> 16) & 0x3F) * (31-alpha))) >> 5;
++        }
++        color = r | (g << 8) | (b << 16) | (std::max(alpha, dstalpha) << 24);
++    }
++
++    if (p.TranslucentDepth) Depth[addr] = z;
++    Color[addr] = color;
++    Attr[addr] = attr;
++}
++
++u32 SoftRendererHD::FogDensity(u32 z) const
++{
++    u32 id = 0, frac = 0;
++    if (z >= R.FogOffset)
++    {
++        z = ((z - R.FogOffset) >> 2) << R.FogShift;
++        id = z >> 17;
++        if (id >= 32) id = 32;
++        else          frac = z & 0x1FFFF;
++    }
++    u32 density = ((R.FogDensity[id] * (0x20000-frac)) + (R.FogDensity[id+1] * frac)) >> 17;
++    return density >= 127 ? 128 : density;
++}
++
++void SoftRendererHD::FinalRows(int y0, int y1)
++{
++    if (R.DispCnt & (1<<5))
++    {
++        // edge marking. on a DS the line is one pixel thick; here, around half a native pixel
++        const int dist = (Scale + 1) / 2;
++        for (int y = y0; y < y1; y++)
++        {
++            for (int x = 0; x < Width; x++)
++            {
++                const u32 addr = y*Width + x;
++                if (!(Attr[addr] & AttrEdge)) continue;
++                const u32 polyid = Attr[addr] >> 24;
++                const u32 z = Depth[addr];
++                auto differs = [&](int nx, int ny)
++                {
++                    u32 nid = R.ClearAttr >> 24, nz = R.ClearDepth;
++                    if (nx >= 0 && nx < Width && ny >= 0 && ny < Height)
++                    {
++                        nid = Attr[ny*Width + nx] >> 24;
++                        nz = Depth[ny*Width + nx];
++                    }
++                    return nid != polyid && z < nz;
++                };
++                if (differs(x-dist, y) || differs(x+dist, y) || differs(x, y-dist) || differs(x, y+dist))
++                    Color[addr] = R.Edge[polyid >> 3] | (Color[addr] & 0xFF000000);
++            }
++        }
++    }
++
++    if (R.DispCnt & (1<<7))
++    {
++        const bool fogcolor = !(R.DispCnt & (1<<6));
++        const u32 fr = R.FogColor & 0x3F, fg = (R.FogColor >> 8) & 0x3F, fb = (R.FogColor >> 16) & 0x3F, fa = R.FogColor >> 24;
++        for (int addr = y0*Width; addr < y1*Width; addr++)
++        {
++            if (!(Attr[addr] & (1<<15))) continue;
++            const u32 density = FogDensity(Depth[addr]);
++            const u32 c = Color[addr];
++            u32 r = c & 0x3F, g = (c >> 8) & 0x3F, b = (c >> 16) & 0x3F, a = (c >> 24) & 0x1F;
++            if (fogcolor)
++            {
++                r = ((fr * density) + (r * (128-density))) >> 7;
++                g = ((fg * density) + (g * (128-density))) >> 7;
++                b = ((fb * density) + (b * (128-density))) >> 7;
++            }
++            a = ((fa * density) + (a * (128-density))) >> 7;
++            Color[addr] = r | (g << 8) | (b << 16) | (a << 24);
++        }
++    }
++}
++
++// putting everything together
++
++void SoftRendererHD::Compose(const u32* top, const u32* bottom, int buffer, bool native)
++{
++    const bool plain = native || !Valid;
++    Launch({ { NumBands, [this, top, bottom, buffer, plain](int i)
++        {
++            u32* const frame = Frames[buffer].data();
++            for (int y = i * BandLines; y < (i+1) * BandLines; y++)
++            {
++                for (int screen = 0; screen < 2; screen++)
++                {
++                    const u32* src = &(screen ? bottom : top)[y * 256];
++                    u32* dst = &frame[(size_t)(screen * 192 + y) * Scale * Width];
++                    const Line& line = Lines[y];
++                    if (!plain && line.Compose && line.Screen == screen)
++                    {
++                        ComposeLine(line, src, dst);
++                        continue;
++                    }
++                    for (int x = 0; x < 256; x++)
++                        for (int sx = 0; sx < Scale; sx++) dst[x*Scale + sx] = src[x];
++                    for (int sy = 1; sy < Scale; sy++) memcpy(&dst[sy*Width], dst, Width*4);
++                }
++            }
++        } } });
++}
++
++void SoftRendererHD::ComposeLine(const Line& line, const u32* native, u32* dst) const
++{
++    for (int x = 0; x < 256; x++)
++    {
++        const u32 p0 = line.Stack[x], p1 = line.Stack[256 + x], p2 = line.Stack[512 + x];
++        if (p0 != Placeholder3D && p1 != Placeholder3D)
++        {
++            for (int sy = 0; sy < Scale; sy++)
++                for (int sx = 0; sx < Scale; sx++) dst[sy*Width + x*Scale + sx] = native[x];
++            continue;
++        }
++
++        // the 3D layer can be scrolled horizontally
++        const int x3D = (x + line.XPos) & 0x1FF;
++        const u32* src = &Color[(size_t)line.Line3D * Scale * Width + (x3D < 256 ? x3D * Scale : 0)];
++        u32 last = 0, lastout = 0;
++        bool first = true;
++        for (int sy = 0; sy < Scale; sy++, src += Width)
++        {
++            for (int sx = 0; sx < Scale; sx++)
++            {
++                const u32 c = x3D < 256 ? src[sx] : 0;
++                if (first || c != last)
++                {
++                    const bool visible = (c >> 24) != 0;
++                    u32 val1, val2;
++                    if (p0 == Placeholder3D)
++                    {
++                        val1 = visible ? (c | 0x40000000) : p1;
++                        val2 = visible ? p1 : p2;
++                    }
++                    else
++                    {
++                        val1 = p0;
++                        val2 = visible ? (c | 0x40000000) : p2;
++                    }
++                    last = c;
++                    lastout = ExpandPixel(MasterBrightness(line.MasterBrightness,
++                        SoftRenderer2D::ColorComposite(line.Blend, line.Window[x], val1, val2)));
++                    first = false;
++                }
++                dst[sy*Width + x*Scale + sx] = lastout;
++            }
++        }
++    }
++}
++
++void SoftRendererHD::Finish()
++{
++    Wait();
++}
++
++}
+diff --git a/src/GPU_SoftHD.h b/src/GPU_SoftHD.h
+new file mode 100644
+index 0000000..16ab657
+--- /dev/null
++++ b/src/GPU_SoftHD.h
+@@ -0,0 +1,213 @@
++/*
++    This file is part of melonDS, with the emusoto changes.
++
++    melonDS is free software: you can redistribute it and/or modify it under
++    the terms of the GNU General Public License as published by the Free
++    Software Foundation, either version 3 of the License, or (at your option)
++    any later version.
++
++    melonDS is distributed in the hope that it will be useful, but WITHOUT ANY
++    WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++    FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License along
++    with melonDS. If not, see http://www.gnu.org/licenses/.
++*/
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include "GPU.h"
++#include "GPU3D_Texcache.h"
++
++namespace melonDS
++{
++
++// Upscaled 3D for the software renderer, for platforms with no usable OpenGL.
++//
++// The regular software renderer keeps running at the native resolution: what it draws is what
++// display captures (and thus the game) see. This class draws the same polygons again at N times
++// the resolution on its own threads, then puts them between the 2D layers of each scanline.
++//
++// Timeline: polygons are copied at scanline 215 (Start), drawn in the background, needed at
++// scanline 192 of the next frame (Compose), and the frame is ready when Finish returns.
++class SoftRendererHD
++{
++public:
++    static constexpr int MaxScale = 4;
++
++    // stands for the 3D layer in the stack of 2D pixels; colors have 6 bits per channel,
++    // so no real pixel can have this value
++    static constexpr u32 Placeholder3D = 0x40FFFFFF;
++
++    // in the attribute buffer: this pixel is next to the border of its polygon
++    static constexpr u32 AttrEdge = 0x1;
++
++    struct BlendRegs
++    {
++        u32 BlendCnt;
++        u32 EVA, EVB, EVY;
++    };
++
++    // what is needed to rebuild a scanline of the engine A at a higher resolution
++    struct Line
++    {
++        bool Compose;           // false: the native scanline is just enlarged
++        u8 Screen;              // 0=top 1=bottom
++        u16 Line3D;
++        u16 XPos;
++        u16 MasterBrightness;
++        BlendRegs Blend;
++        alignas(8) u32 Stack[256*3];  // the three topmost pixels
++        alignas(8) u8 Window[256];
++    };
++
++    SoftRendererHD(melonDS::GPU& gpu, int scale);
++    ~SoftRendererHD();
++    SoftRendererHD(const SoftRendererHD&) = delete;
++    SoftRendererHD& operator=(const SoftRendererHD&) = delete;
++
++    int GetScale() const { return Scale; }
++
++    void Reset();
++    // the frame that was drawn doesn't belong to the current state anymore
++    void Discard();
++
++    // brings the texture memory up to date; returns whether it changed
++    bool UpdateTextures();
++    void Start(bool identical);
++    void FinishRaster();
++
++    Line& GetLine(u32 line) { return Lines[line]; }
++    void Compose(const u32* top, const u32* bottom, int buffer, bool native);
++    void Finish();
++
++    // both screens, one on top of the other: (256*scale) x (384*scale), BGRA
++    u32* GetFrame(int buffer) { return Frames[buffer].data(); }
++
++private:
++    struct Texture
++    {
++        std::unique_ptr<u32[]> Layers[64];
++    };
++
++    class TextureLoader
++    {
++    public:
++        Texture* GenerateTexture(u32 width, u32 height, u32 layers) { return new Texture; }
++        void UploadTexture(Texture* handle, u32 width, u32 height, u32 layer, u32* data);
++        void DeleteTexture(Texture* handle) { delete handle; }
++    };
++
++    enum { AttrZ, AttrIW, AttrS, AttrT, AttrR, AttrG, AttrB, NumAttrs };
++
++    struct Vert
++    {
++        float X, Y;
++        // S, T, R, G and B (and Z when W-buffering) are divided by W
++        float A[NumAttrs];
++    };
++
++    struct Poly
++    {
++        Vert V[10];
++        int NumVerts;
++        int YStart, YEnd;
++
++        const u32* Tex;
++        s32 TexWidth, TexHeight;
++        u32 TexParam;
++
++        u32 Attr;           // as it goes in the attribute buffer
++        u32 Alpha;
++        u8 BlendMode;
++        u8 DepthMode;       // 0=less 1=less, or equal over back faces 2=equal (Z) 3=equal (W)
++        bool WBuffer;
++        bool Affine;        // all the W values are the same
++        bool FlatColor;
++        bool Wireframe;
++        bool ShadowMask, Shadow;
++        bool TranslucentDepth;
++    };
++
++    struct Band
++    {
++        int YStart, YEnd;
++        std::vector<u8> Stencil;
++        std::vector<u8> PrevIsShadowMask;
++    };
++
++    // copy of the 3D registers, so that the threads never touch the GPU state
++    struct Regs
++    {
++        u32 DispCnt;
++        u32 AlphaRef;
++        std::array<u32, 32> Toon;
++        std::array<u32, 8> Edge;
++        u32 FogColor, FogOffset, FogShift;
++        std::array<u8, 34> FogDensity;
++        u32 ClearColor, ClearDepth, ClearAttr;
++        bool ClearBitmap;
++    };
++
++    melonDS::GPU& GPU;
++    const int Scale;
++    const int Width, Height;
++
++    Texcache<TextureLoader, Texture*> Textures;
++
++    std::vector<Poly> Polys;
++    int NumPolys = 0;
++    Regs R {};
++    // the clear bitmap, at the native resolution
++    std::vector<u32> BitmapColor, BitmapDepth, BitmapAttr;
++
++    std::vector<u32> Color, Depth, Attr;
++    std::vector<Band> Bands;
++    bool Valid = false;
++
++    std::vector<Line> Lines;
++    std::vector<u32> Frames[2];
++
++    void SetupPolygon(Poly& p, const Polygon& polygon);
++    void ClearRows(int y0, int y1);
++    void DrawPolygon(Band& band, const Poly& p);
++    template<bool Affine> void DrawSpan(Band& band, const Poly& p, int y, int x0, int x1, u32 edge, const float* a, const float* da);
++    u32 ShadePixel(const Poly& p, u32 vr, u32 vg, u32 vb, s32 s, s32 t) const;
++    void PlotTranslucent(u32 addr, u32 color, s32 z, const Poly& p);
++    u32 FogDensity(u32 z) const;
++    void FinalRows(int y0, int y1);
++    void ComposeLine(const Line& line, const u32* native, u32* dst) const;
++
++    // threads: a job is a list of stages, each one with a number of independent pieces.
++    // a stage begins when all the pieces of the previous one are done
++    struct Stage
++    {
++        int Count;
++        std::function<void(int)> Run;
++    };
++
++    std::vector<std::thread> Threads;
++    std::mutex Lock;
++    std::condition_variable WorkReady, WorkDone;
++    std::vector<Stage> Stages;
++    size_t CurStage = 0;
++    int NextPiece = 0, PiecesLeft = 0;
++    bool Quit = false;
++
++    void StartThreads();
++    void Launch(std::vector<Stage> stages);
++    void Wait();
++    bool RunPiece(std::unique_lock<std::mutex>& lock);
++    void ThreadFunc();
++};
++
++}

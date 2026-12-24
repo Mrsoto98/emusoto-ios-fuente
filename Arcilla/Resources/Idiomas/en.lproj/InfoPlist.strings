@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "For DS games that ask you to blow or talk. Only the game uses the sound: it isn't recorded or sent.";
+"NSLocalNetworkUsageDescription" = "To play together with other phones on your Wi-Fi, in DS and 3DS games.";

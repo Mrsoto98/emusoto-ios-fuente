@@ -1,0 +1,388 @@
+diff --git a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+index c9c9464..9ca41b7 100644
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -60,6 +60,8 @@ static constexpr const char* use_hw_shader = citra_setting(BaseKeys::use_hw_shad
+ static constexpr const char* use_shader_jit = citra_setting(BaseKeys::use_shader_jit);
+ static constexpr const char* shaders_accurate_mul = citra_setting(BaseKeys::shaders_accurate_mul);
+ static constexpr const char* use_disk_shader_cache = citra_setting(BaseKeys::use_disk_shader_cache);
++static constexpr const char* async_shader_compilation =
++    citra_setting(BaseKeys::async_shader_compilation);
+ static constexpr const char* resolution_factor = citra_setting(BaseKeys::resolution_factor);
+ static constexpr const char* texture_filter = citra_setting(BaseKeys::texture_filter);
+ static constexpr const char* texture_sampling = citra_setting(BaseKeys::texture_sampling);
+@@ -362,6 +364,20 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
+         },
+         config::enabled
+     },
++    {
++        config::graphics::async_shader_compilation,
++        "Asynchronous Shader Compilation",
++        "Async Shaders",
++        "Build new shaders without stopping the emulation. Objects may appear slightly late the first time.",
++        nullptr,
++        config::category::graphics,
++        {
++            { config::enabled, "Enabled" },
++            { config::disabled, "Disabled" },
++            { nullptr, nullptr }
++        },
++        config::disabled
++    },
+     {
+         config::graphics::use_disk_shader_cache,
+         "Hardware Shader Cache",
+@@ -994,6 +1010,10 @@ static void ParseGraphicsOptions(void) {
+         LibRetro::FetchVariable(config::graphics::shaders_accurate_mul, config::enabled) ==
+         config::enabled;
+ 
++    Settings::values.async_shader_compilation =
++        LibRetro::FetchVariable(config::graphics::async_shader_compilation, config::disabled) ==
++        config::enabled;
++
+     Settings::values.use_disk_shader_cache =
+         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
+         config::enabled;
+diff --git a/src/common/thread_worker.h b/src/common/thread_worker.h
+index 40e46e2..4c6e703 100644
+--- a/src/common/thread_worker.h
++++ b/src/common/thread_worker.h
+@@ -6,13 +6,13 @@
+ 
+ #include <atomic>
+ #include <condition_variable>
++#include <deque>
+ #include <functional>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+ #include <type_traits>
+ #include <vector>
+-#include <queue>
+ 
+ #include "common/polyfill_thread.h"
+ #include "common/thread.h"
+@@ -56,7 +56,7 @@ public:
+                             break;
+                         }
+                         task = std::move(requests.front());
+-                        requests.pop();
++                        requests.pop_front();
+                     }
+                     if constexpr (with_state) {
+                         task(&state);
+@@ -81,10 +81,15 @@ public:
+     StatefulThreadWorker& operator=(StatefulThreadWorker&&) = delete;
+     StatefulThreadWorker(StatefulThreadWorker&&) = delete;
+ 
+-    void QueueWork(Task work) {
++    /// Urgent work runs before everything that is still waiting in the queue
++    void QueueWork(Task work, bool urgent = false) {
+         {
+             std::unique_lock lock{queue_mutex};
+-            requests.emplace(std::move(work));
++            if (urgent) {
++                requests.emplace_front(std::move(work));
++            } else {
++                requests.emplace_back(std::move(work));
++            }
+             ++work_scheduled;
+         }
+         condition.notify_one();
+@@ -107,7 +112,7 @@ public:
+     }
+ 
+ private:
+-    std::queue<Task> requests;
++    std::deque<Task> requests;
+     std::mutex queue_mutex;
+     std::condition_variable_any condition;
+     std::condition_variable wait_condition;
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 5cf8c83..a462df1 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -85,6 +85,9 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
+     // The pipeline is currently being compiled. We can either wait for it
+     // or skip the draw.
+     if (is_pending) {
++        if (wait_built && !is_urgent) {
++            QueueBuild(true);
++        }
+         return wait_built;
+     }
+ 
+@@ -101,11 +104,23 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
+     }
+ 
+     // Fallback to (a)synchronous compilation
+-    worker->QueueWork([this] { Build(); });
++    QueueBuild(wait_built);
+     is_pending = true;
+     return wait_built;
+ }
+ 
++void GraphicsPipeline::QueueBuild(bool urgent) {
++    is_urgent = urgent;
++    worker->QueueWork(
++        [this] {
++            // It can be in the queue twice if it became urgent later
++            if (!build_started.test_and_set()) {
++                Build();
++            }
++        },
++        urgent);
++}
++
+ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+     MICROPROFILE_SCOPE(Vulkan_Pipeline);
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index b3d6793..313be63 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -21,7 +21,8 @@ public:
+     AsyncHandle(bool is_done_ = false) : is_done{is_done_} {}
+ 
+     [[nodiscard]] bool IsDone() noexcept {
+-        return is_done.load(std::memory_order::relaxed);
++        // What was built has to be visible to the thread that sees the flag
++        return is_done.load(std::memory_order::acquire);
+     }
+ 
+     void WaitDone() noexcept {
+@@ -312,6 +313,8 @@ struct Shader : public Common::AsyncHandle {
+     vk::ShaderModule module;
+     vk::Device device;
+     std::string program;
++    /// Hash of the generated code. Different configs can produce the same code.
++    u64 code_id{};
+ };
+ 
+ class GraphicsPipeline : public Common::AsyncHandle {
+@@ -330,6 +333,10 @@ public:
+         return *pipeline;
+     }
+ 
++private:
++    /// Queues the build in the worker, before the rest of the work if a draw is waiting for it
++    void QueueBuild(bool urgent);
++
+ private:
+     const Instance& instance;
+     RenderManager& renderpass_cache;
+@@ -342,6 +349,8 @@ private:
+     PipelineInfo info;
+     std::array<Shader*, 3> stages;
+     bool is_pending{};
++    bool is_urgent{};
++    std::atomic_flag build_started{};
+ };
+ 
+ } // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 077541c..f811cdb 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -474,8 +474,10 @@ bool Instance::CreateDevice() {
+         add_extension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, is_nvidia,
+                       "it is broken on Nvidia drivers");
+     const bool has_pipeline_creation_cache_control =
+-        add_extension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME, is_nvidia,
+-                      "it is broken on Nvidia drivers");
++        add_extension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
++                      is_nvidia || is_moltenvk,
++                      "it is broken on Nvidia drivers, and MoltenVK compiles the pipeline or "
++                      "waits for other threads even when asked not to");
+     const bool has_fragment_shader_barycentric =
+         add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, is_moltenvk,
+                       "the PerVertexKHR attribute is not supported by MoltenVK");
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 675bb4c..37f43eb 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -379,6 +379,13 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
+         return static_cast<u32>(tid >> 32) == APPLET_TID_HIGH;
+     };
+ 
++    // The workers and the scheduler use the shaders and pipelines of the caches erased below
++    const auto wait_workers = [this] {
++        scheduler.WaitWorker();
++        pipeline_workers.WaitForRequests();
++        shader_workers.WaitForRequests();
++    };
++
+     bool prev_applet = curr_disk_cache ? is_applet(curr_disk_cache->GetProgramID()) : false;
+     bool new_applet = is_applet(disk_caches[new_pos]->GetProgramID());
+     curr_disk_cache = disk_caches[new_pos];
+@@ -391,6 +398,7 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
+                 it++;
+                 continue;
+             }
++            wait_workers();
+             it = disk_caches.erase(it);
+         }
+     }
+@@ -401,6 +409,7 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
+                 it++;
+                 continue;
+             }
++            wait_workers();
+             it = disk_caches.erase(it);
+         }
+     }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6b753b8..6c2fb84 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -632,19 +632,22 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     if (accelerate) {
+         succeeded = AccelerateDrawBatchInternal(is_indexed);
+     } else {
+-        pipeline_cache.BindPipeline(pipeline_info, true);
+-
+-        const u32 vertex_count = static_cast<u32>(vertex_batch.size());
+-        const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
+-        const auto [buffer, offset, _] = stream_buffer.Map(vertex_size, sizeof(HardwareVertex));
+-
+-        std::memcpy(buffer, vertex_batch.data(), vertex_size);
+-        stream_buffer.Commit(vertex_size);
+-
+-        scheduler.Record([this, offset = offset, vertex_count](vk::CommandBuffer cmdbuf) {
+-            cmdbuf.bindVertexBuffers(0, stream_buffer.Handle(), offset);
+-            cmdbuf.draw(vertex_count, 1, 0, 0);
+-        });
++        // Small draws are usually part of the UI or build a texture only once, so they cannot be
++        // skipped
++        const bool wait_built = !async_shaders || vertex_batch.size() <= 6;
++        if (pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
++            const u32 vertex_count = static_cast<u32>(vertex_batch.size());
++            const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
++            const auto [buffer, offset, _] = stream_buffer.Map(vertex_size, sizeof(HardwareVertex));
++
++            std::memcpy(buffer, vertex_batch.data(), vertex_size);
++            stream_buffer.Commit(vertex_size);
++
++            scheduler.Record([this, offset = offset, vertex_count](vk::CommandBuffer cmdbuf) {
++                cmdbuf.bindVertexBuffers(0, stream_buffer.Handle(), offset);
++                cmdbuf.draw(vertex_count, 1, 0, 0);
++            });
++        }
+     }
+ 
+     vertex_batch.clear();
+diff --git a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+index e7d3085..7a330b1 100644
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include <mutex>
+ #include <utility>
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ #include "common/microprofile.h"
+ #include "common/thread.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+@@ -116,6 +120,10 @@ void Scheduler::DispatchWork() {
+ 
+ void Scheduler::WorkerThread(std::stop_token stop_token) {
+     Common::SetCurrentThreadName("VulkanWorker");
++#ifdef __APPLE__
++    // Every frame waits for this thread, so keep it on the fast cores like the emulation thread
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+     const auto TryPopQueue{[this](auto& work) -> bool {
+         if (work_queue.empty()) {
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index db0b1eb..ebd94fb 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -122,6 +122,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
+             LOG_NEW_OBJECT(Render_Vulkan, "New VS SPIRV {:016X}", spirv_id);
+ 
+             shader.program = std::move(program);
++            shader.code_id = spirv_id;
+             const vk::Device device = parent.instance.GetDevice();
+             parent.shader_workers.QueueWork([device, &shader, this, spirv_id] {
+                 auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
+@@ -235,10 +236,17 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
+     }
+ }
+ 
++u64 ShaderDiskCache::PipelineHash(StaticPipelineInfo info, const Shader* vertex_shader) const {
++    // The VS config includes all the shader memory, even what is left of other shaders. Identify
++    // the shader by its code, so that a pipeline is not built again when only the rest changes.
++    info.shader_ids[ProgramType::VS] = vertex_shader->code_id;
++    return info.OptimizedHash(parent.instance);
++}
++
+ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
+ 
+     u64 hash = info.Hash();
+-    u64 optimized_hash = info.state.OptimizedHash(parent.instance);
++    u64 optimized_hash = PipelineHash(info.state, parent.current_shaders[ProgramType::VS]);
+ 
+     auto [it, new_pipeline] = graphics_pipelines.try_emplace(optimized_hash);
+     if (new_pipeline) {
+@@ -693,6 +701,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
+                     const auto spirv = std::span<const u32>(
+                         reinterpret_cast<const u32*>(spirv_data), spirv_size / sizeof(u32));
+ 
++                    iter_prog->second.code_id = curr.Id();
+                     iter_prog->second.module = CompileSPV(spirv, parent.instance.GetDevice());
+                     iter_prog->second.MarkDone();
+ 
+@@ -850,6 +859,7 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
+ 
+                     auto spirv = CompileGLSL(program_glsl, vk::ShaderStageFlagBits::eVertex);
+ 
++                    iter_prog->second.code_id = spirv_id;
+                     iter_prog->second.module = CompileSPV(spirv, parent.instance.GetDevice());
+                     iter_prog->second.MarkDone();
+ 
+@@ -1403,13 +1413,6 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+             }
+ 
+             known_graphic_pipelines.emplace(curr.Id());
+-            auto pl_hash_opt = entry->pl_info.OptimizedHash(parent.instance);
+-
+-            if (graphics_pipelines.find(pl_hash_opt) != graphics_pipelines.end()) {
+-                // Multiple entries can have the same optimized hash. Skip if that's the case.
+-                LOG_DEBUG(Render_Vulkan, "    skipping.", curr.Id());
+-                continue;
+-            }
+ 
+             // Fetch all the shaders used in the pipeline,
+             // if any is missing we cannot build it.
+@@ -1433,6 +1436,13 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+                 shaders[ProgramType::VS] = &parent.trivial_vertex_shader;
+             }
+ 
++            const u64 pl_hash_opt = PipelineHash(entry->pl_info, shaders[ProgramType::VS]);
++            if (graphics_pipelines.find(pl_hash_opt) != graphics_pipelines.end()) {
++                // Multiple entries can have the same optimized hash. Skip if that's the case.
++                LOG_DEBUG(Render_Vulkan, "    skipping.", curr.Id());
++                continue;
++            }
++
+             auto it_fs = fragment_shaders.find(entry->pl_info.shader_ids[ProgramType::FS]);
+             if (it_fs == fragment_shaders.end()) {
+                 LOG_ERROR(Render_Vulkan, "Missing fragment shader {:016X} for pipeline {:016X}",
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+index 568e9bc..5448837 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+@@ -340,6 +340,9 @@ private:
+ 
+     void AppendPLConfig(CacheFile& file, const PLConfigEntry& entry, u64 config_id);
+ 
++    /// Hash of a pipeline, with the vertex shader identified by its code
++    u64 PipelineHash(StaticPipelineInfo info, const Shader* vertex_shader) const;
++
+     CacheFile vs_cache;
+     CacheFile fs_cache;
+     CacheFile gs_cache;

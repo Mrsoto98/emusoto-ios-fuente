@@ -1,0 +1,4 @@
+bergamot-translator-worker.js y .wasm: motor de traducción de Firefox (Bergamot), sin cambios.
+Origen: https://www.npmjs.com/package/@browsermt/bergamot-translator versión 0.4.9
+Código: https://github.com/browsermt/bergamot-translator
+Licencia: MPL-2.0

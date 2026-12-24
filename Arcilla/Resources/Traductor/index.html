@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<script>
+// What the engine calls these functions, and how the ones that it brings itself are named
+const GEMM = {
+    int8_prepare_a: 'int8PrepareAFallback', int8_prepare_b: 'int8PrepareBFallback', int8_prepare_b_from_transposed: 'int8PrepareBFromTransposedFallback',
+    int8_prepare_b_from_quantized_transposed: 'int8PrepareBFromQuantizedTransposedFallback', int8_prepare_bias: 'int8PrepareBiasFallback',
+    int8_multiply_and_add_bias: 'int8MultiplyAndAddBiasFallback', int8_select_columns_of_b: 'int8SelectColumnsOfBFallback',
+};
+const CONFIG = `beam-size: 1
+normalize: 1.0
+word-penalty: 0
+cpu-threads: 0
+gemm-precision: int8shiftAlphaAll
+skip-cost: true
+alignment: soft
+quiet: true
+quiet-translation: true
+max-length-break: 128
+mini-batch-words: 1024
+workspace: 128
+max-length-factor: 2.0
+`;
+let service, model;
+
+async function bytes(url) {
+    const answer = await fetch(url);
+    if (!answer.ok) throw Error(`${url}: ${answer.status}`);
+    return answer.arrayBuffer();
+}
+
+const engine = new Promise((resolve, reject) => {
+    window.Module = {
+        instantiateWasm(info, accept) {
+            const gemm = Object.fromEntries(Object.entries(GEMM).map(([name, own]) => [name, (...args) => Module.asm[own](...args)]));
+            bytes('bergamot-translator-worker.wasm').then(code => WebAssembly.instantiate(code, {...info, wasm_gemm: gemm})).then(({instance}) => accept(instance)).catch(reject);
+            return {};
+        },
+        onRuntimeInitialized: () => resolve(),
+        onAbort: reason => { reject(Error(reason)); },
+    };
+});
+
+/** @param vocabs Names of one file, or of two if each language has its own */
+async function load(vocabs) {
+    try {
+        await engine;
+        const memory = (data, alignment) => {
+            const place = new Module.AlignedMemory(data.byteLength, alignment);
+            place.getByteArrayView().set(new Int8Array(data));
+            return place;
+        };
+        const words = new Module.AlignedMemoryList();
+        for (const name of vocabs) words.push_back(memory(await bytes('model/' + name), 64));
+        const weights = memory(await bytes('model/model'), 256);
+        const shortlist = memory(await bytes('model/lexicalShortlist'), 64);
+        model = new Module.TranslationModel(CONFIG, weights, shortlist, words, null);
+        service = new Module.BlockingService({cacheSize: 0});
+        translate(-1, ['Hello.']);
+        app.onLoaded(null);
+    } catch (error) {
+        app.onLoaded(String(error));
+    }
+}
+
+function translate(id, texts) {
+    try {
+        const input = new Module.VectorString();
+        const options = new Module.VectorResponseOptions();
+        texts.forEach(text => {
+            input.push_back(text);
+            options.push_back({alignment: false, html: false, qualityScores: false});
+        });
+        const answers = service.translate(model, input, options);
+        const result = texts.map((_, index) => answers.get(index).getTranslatedText());
+        [input, options, answers].forEach(it => it.delete());
+        if (id >= 0) app.onTranslated(id, JSON.stringify(result), null);
+    } catch (error) {
+        if (id < 0) throw error;
+        app.onTranslated(id, null, String(error));
+    }
+}
+</script>
+<script src="bergamot-translator-worker.js"></script>

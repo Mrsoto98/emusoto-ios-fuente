@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "Pour les jeux DS qui te demandent de souffler ou de parler. Seul le jeu utilise le son : il n'est ni enregistré ni envoyé.";
+"NSLocalNetworkUsageDescription" = "Pour jouer ensemble avec d'autres téléphones de ton Wi-Fi, dans les jeux DS et 3DS.";
