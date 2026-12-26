@@ -75,7 +75,7 @@ enum Consola: String, CaseIterable, Identifiable {
         guard ajustes.object(forKey: clave) == nil else { return }
         ajustes.set(true, forKey: clave)
         guard ajustes.bool(forKey: "bienvenidaVista") else { return }
-        for consola in allCases where consola.conBasica && ajustes.object(forKey: consola.claveTema) == nil {
+        for consola in allCases where consola != .psp && ajustes.object(forKey: consola.claveTema) == nil {
             ajustes.set("clasica", forKey: consola.claveTema)
         }
     }
@@ -86,7 +86,10 @@ enum Consola: String, CaseIterable, Identifiable {
         guard !Carcasas.temas.isEmpty else { return }
         for consola in allCases {
             for clave in [consola.claveTema, consola.claveTemaGuardado] {
-                guard let tema = ajustes.string(forKey: clave), !tema.isEmpty, tema != Carcasas.basica else { continue }
+                guard let tema = ajustes.string(forKey: clave) else { continue }
+                // La consola de piezas ya no se puede elegir
+                if tema.isEmpty, clave == consola.claveTema { ajustes.set(Carcasas.basica, forKey: clave) }
+                guard !tema.isEmpty, tema != Carcasas.basica else { continue }
                 if !Carcasas.hay(tema, consola: consola) { ajustes.set("clasica", forKey: clave) }
             }
         }
@@ -175,8 +178,6 @@ enum Consola: String, CaseIterable, Identifiable {
     var conSimbolos: Bool { self == .psp }
     /// Dibuja con la GPU, y se elige su calidad. Las demás las dibuja el procesador
     var conGPU: Bool { self == .tres || self == .psp }
-    /// La PSP no tiene consola básica: sin carcasa se juega con los botones de piezas, como en Android
-    var conBasica: Bool { self != .psp }
     /// La Game Boy no tiene L ni R
     var tieneLR: Bool { self != .gb }
     /// Una sola pantalla (sin táctil ni modos)

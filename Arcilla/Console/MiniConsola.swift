@@ -16,7 +16,7 @@ struct MiniConsola: View {
     var body: some View {
         GeometryReader { g in
             let k = g.size.width / vista.width
-            let dibujo = Carcasas.dibujo(tema: tema, tumbado: tumbado, modo: modo, consola: consola)
+            let dibujo = Carcasas.dibujo(tema: tema, tumbado: tumbado, modo: modo, consola: consola, cambiadas: cambiadas)
             ZStack(alignment: .topLeading) {
                 Color(hex: 0x14111E)
                 if let dibujo, let mini = miniatura(dibujo, ancho: max(g.size.width, 60) * 1.3) {
@@ -42,7 +42,7 @@ struct MiniConsola: View {
     }
 
     private func miniatura(_ d: DibujoCarcasa, ancho: CGFloat) -> UIImage? {
-        guard d.esBasica else { return Arte.miniatura(d.archivo, carpeta: "Carcasas", ancho: ancho) }
+        guard d.esBasica else { return Arte.miniatura(d.clave, carpeta: "Carcasas", ancho: ancho) }
         return ConsolaBasica.miniatura(d, pintura, ancho: ancho)
     }
 
@@ -79,7 +79,7 @@ struct MiniConsola: View {
         let escena = Escena(tamano: vista, seguro: EdgeInsets(), modo: modo, dibujo: nil, cambiadas: cambiadas, forma: consola.forma)
         let sitios = Mandos(zona: escena.mandos, tumbado: tumbado, consola: consola).marcos(en: vista)
         return ZStack(alignment: .topLeading) {
-            FondoConsola(color: pintura.color, dibujo: pintura.dibujo, estilo: pintura.estilo, foto: FotoFondo.imagen(pintura.foto))
+            FondoConsola(color: pintura.color, dibujo: pintura.dibujo, foto: FotoFondo.imagen(pintura.foto))
             pantallas(escena.colocacion, k)
             ForEach(PiezaMando.allCases, id: \.self) { p in
                 if let r0 = sitios[p]?.ahora {

@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "libretro.h"
 #include "EmuFiltros.h"
@@ -68,6 +69,8 @@ static struct {
     int (*miembros)(char *nombres, size_t tam);
 } salas3DS;
 static EmuRelojSincronizar relojAzahar;
+// Lo que ven las cámaras de la 3DS, también de nuestro Azahar
+static void (*camaraAzahar)(const uint8_t *rgba, int ancho, int alto, int llenar);
 // Entrar en una sala puede tardar segundos en otro hilo, y mientras tanto no se puede cerrar el juego
 static pthread_rwlock_t cerrojoSala = PTHREAD_RWLOCK_INITIALIZER;
 static bool haySala;
@@ -551,9 +554,33 @@ static void contarMarco(void) {
     }
 }
 
+/// «Mejorar los dibujos» de la DS. Cada pantalla se redibuja en un hilo.
+static CFDataRef redibujarMarcoDS(CFDataRef original, unsigned *ancho, unsigned *alto, size_t *paso) {
+    unsigned escala = *ancho / 256;
+    if (escala < 1 || escala > 4 || *ancho != 256 * escala || *alto != 384 * escala) return NULL;
+    // Los juegos con 3D en las dos pantallas salen sin ampliar aunque se haya elegido más calidad
+    unsigned nueva = escala == 1 ? 3 : escala;
+    size_t pasoNuevo = (size_t)256 * nueva * 4;
+    CFIndex tam = (CFIndex)(pasoNuevo * 384 * nueva);
+    CFMutableDataRef nuevos = CFDataCreateMutable(NULL, tam);
+    if (!nuevos) return NULL;
+    CFDataSetLength(nuevos, tam);
+    const uint32_t *origen = (const uint32_t *)CFDataGetBytePtr(original);
+    uint32_t *destino = (uint32_t *)CFDataGetMutableBytePtr(nuevos);
+    size_t pasoOrigen = *paso / 4;
+    dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t pantalla) {
+        EmuFiltroDibujosDS((unsigned)pantalla, origen, escala, pasoOrigen, destino, nueva, pasoNuevo / 4);
+    });
+    *ancho = 256 * nueva;
+    *alto = 384 * nueva;
+    *paso = pasoNuevo;
+    return nuevos;
+}
+
 /// Amplía la imagen con el filtro elegido. Devuelve los datos nuevos (y cambia las medidas) o NULL si no hay filtro.
 static CFDataRef filtrarMarco(CFDataRef original, unsigned *ancho, unsigned *alto, size_t *paso) {
     EmuFiltroTipo tipo = (EmuFiltroTipo)atomic_load(&filtroActual);
+    if (tipo == EmuFiltroTipoDibujos) return consolaActual == EmuConsolaDS ? redibujarMarcoDS(original, ancho, alto, paso) : NULL;
     unsigned veces = EmuFiltroEscala(tipo);
     if (veces == 1 || usaGPU(consolaActual)) return NULL;
     // Con el 3D en HD la imagen de la DS ya viene ampliada
@@ -979,8 +1006,11 @@ static BOOL cargarSimbolos(void) {
     nucleo.set_controller_port_device =
         (__typeof__(nucleo.set_controller_port_device))dlsym(bibliotecaNucleo, "retro_set_controller_port_device");
     relojAzahar = NULL;
+    camaraAzahar = NULL;
     if (consolaActual == EmuConsola3DS) {
         relojAzahar = (EmuRelojSincronizar)dlsym(bibliotecaNucleo, "emusoto_clock_sync");
+        camaraAzahar = (__typeof__(camaraAzahar))dlsym(bibliotecaNucleo, "emusoto_camera_image");
+        if (!camaraAzahar) EmuLog("El motor de 3DS no tiene la cámara");
         salas3DS.crear = (__typeof__(salas3DS.crear))dlsym(bibliotecaNucleo, "emusoto_room_create");
         salas3DS.entrar = (__typeof__(salas3DS.entrar))dlsym(bibliotecaNucleo, "emusoto_room_join");
         salas3DS.salir = (__typeof__(salas3DS.salir))dlsym(bibliotecaNucleo, "emusoto_room_leave");
@@ -1308,7 +1338,18 @@ static BOOL cargarSimbolos(void) {
     } else if (haySala && consolaActual == EmuConsola3DS && salas3DS.salir) {
         salas3DS.salir();
     }
+    if (haySala && camaraAzahar) camaraAzahar(NULL, 0, 0, 0);
     haySala = false;
+    pthread_rwlock_unlock(&cerrojoSala);
+}
+
+// MARK: Cámara
+
+- (void)ponerCamara:(NSData *)pixeles ancho:(NSInteger)ancho alto:(NSInteger)alto llenar:(BOOL)llenar {
+    if (pixeles && (ancho <= 0 || alto <= 0 || pixeles.length < (NSUInteger)(ancho * alto * 4))) return;
+    // Para que no se cierre el juego mientras se copia
+    pthread_rwlock_rdlock(&cerrojoSala);
+    if (haySala && consolaActual == EmuConsola3DS && camaraAzahar) camaraAzahar(pixeles.bytes, (int)ancho, (int)alto, llenar);
     pthread_rwlock_unlock(&cerrojoSala);
 }
 
@@ -1680,9 +1721,10 @@ static BOOL cargarSimbolos(void) {
     // Primero a un archivo nuevo: si la app se cierra a medias, lo de antes sigue bien
     NSString *nuevo = [ruta stringByAppendingString:@".new"];
     [NSFileManager.defaultManager createDirectoryAtPath:ruta.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![datos writeToFile:nuevo atomically:NO]) return NO;
-    [NSFileManager.defaultManager removeItemAtPath:ruta error:nil];
-    BOOL bien = [NSFileManager.defaultManager moveItemAtPath:nuevo toPath:ruta error:nil];
+    // rename() cambia uno por otro de una vez: nunca hay un rato sin ninguno de los dos
+    BOOL bien = [datos writeToFile:nuevo atomically:NO] && rename(nuevo.fileSystemRepresentation, ruta.fileSystemRepresentation) == 0;
+    // Con el móvil lleno queda un trozo que no sirve y ocupa
+    if (!bien) unlink(nuevo.fileSystemRepresentation);
     if (bien) {
         _rutaGuardada = ruta;
         _vueltaGuardada = _vueltasJuego;

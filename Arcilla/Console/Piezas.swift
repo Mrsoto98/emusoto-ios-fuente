@@ -16,7 +16,9 @@ enum IconoArte: Int {
 
 /// Un icono grande de arcilla con su nombre debajo (IconTile en Android).
 struct FichaIcono: View {
-    let icono: IconoArte
+    let icono: IconoArte?
+    /// Un dibujo suelto, si no tiene icono. Se tiñe igual
+    var dibujo: String?
     let texto: String
     /// nil: el color de la consola
     var color: UInt32?
@@ -41,8 +43,8 @@ struct FichaIcono: View {
         } label: {
             VStack(spacing: 4) {
                 Group {
-                    if let dibujo = icono.imagen(estilo, color: tono) {
-                        Image(uiImage: dibujo).resizable().scaledToFit()
+                    if let imagen = icono?.imagen(estilo, color: tono) ?? dibujo.flatMap({ Arte.tenida($0, color: tono) }) {
+                        Image(uiImage: imagen).resizable().scaledToFit()
                     } else {
                         Circle().fill(Color(hex: tono))
                     }

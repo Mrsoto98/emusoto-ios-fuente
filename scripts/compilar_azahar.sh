@@ -7,7 +7,8 @@ VERSION="2127.1.1"
 COMMIT="5f885223e336d9059835cc37255a3999f7dcb042"
 RAIZ="$PWD"
 PARCHES=()
-for NOMBRE in salas paradas reloj trucos guardar; do PARCHES+=("$RAIZ/parches/azahar-$VERSION-$NOMBRE.patch"); done
+for NOMBRE in salas paradas reloj trucos guardar partidas camara; do PARCHES+=("$RAIZ/parches/azahar-$VERSION-$NOMBRE.patch"); done
+FUNCIONES=(room_create room_join room_leave room_members clock_sync camera_image)
 CACHE="$1"
 [ -n "$CACHE" ] || { echo "Falta la carpeta de la caché"; exit 1; }
 for PARCHE in "${PARCHES[@]}"; do [ -f "$PARCHE" ] || { echo "Falta $PARCHE"; exit 1; }; done
@@ -46,6 +47,10 @@ cd "$FUENTE"
 [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "La versión $VERSION de Azahar ya no es la misma"; exit 1; }
 git submodule update --quiet --init --recursive --depth 1 --jobs 8
 for PARCHE in "${PARCHES[@]}"; do git apply "$PARCHE"; done
+# En iPhone solo se ven desde fuera las funciones de esta lista. Se mira ahora, y no después de compilarlo todo
+for F in "${FUNCIONES[@]}"; do
+  grep -qx "_emusoto_$F" src/citra_libretro/libretro.osx.def || { echo "Falta _emusoto_$F en libretro.osx.def (parches/)"; exit 1; }
+done
 
 command -v cmake >/dev/null || brew install cmake
 # Las opciones de .github/workflows/libretro.yml de Azahar (libretro-ios)
@@ -66,7 +71,7 @@ python3 "$RAIZ/scripts/comprobar_motor.py" "$HECHO" \
 cp "$HECHO" "$HECHO.entero"
 xcrun strip -x "$HECHO"
 python3 "$RAIZ/scripts/comprobar_motor.py" "$HECHO" || mv "$HECHO.entero" "$HECHO"
-for F in room_create room_join room_leave room_members clock_sync; do
+for F in "${FUNCIONES[@]}"; do
   nm -gU "$HECHO" | grep "_emusoto_$F$" >/dev/null || { echo "Al motor de 3DS le falta emusoto_$F"; exit 1; }
 done
 cp "$HECHO" "$DYLIB"

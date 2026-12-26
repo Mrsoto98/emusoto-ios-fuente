@@ -36,6 +36,18 @@ Es el mismo que `patches/azahar-2127.1-trucos.patch` de Android. Azahar sabe usa
 
 Es el mismo que `patches/azahar-2127.1-guardar.patch` de Android. Un momento de 3DS son unos 300 MB sin comprimir. El motor los copiaba varias veces, más de 1 GB, y los comprimía con un solo hilo. Ahora los escribe una vez y los comprime con varios. Así da tiempo a guardar cuando se deja la app, antes de que iOS la cierre. Los momentos de antes siguen valiendo.
 
+## azahar-2127.1.1-partidas.patch (3DS)
+
+Es el mismo que `patches/azahar-2127.1-partidas.patch` de Android. Arregla tres cosas:
+
+- Un momento guardaba la ruta completa de la carpeta de las partidas, e iOS cambia esa carpeta cada vez que se actualiza la app. Al seguir un momento de antes de actualizar, el juego no podía leer ni guardar su partida. Ahora la ruta se adapta a la carpeta actual, también en los momentos que ya estaban guardados.
+- Un juego que se cierra solo (algunos lo hacen si no pueden guardar) dejaba la pantalla muerta, y ese estado se guardaba al salir. Ahora el juego empieza de nuevo.
+- Un truco con una condición dentro de un bucle que acaba en `D2000000` podía parar el juego para siempre. Además, cada carga de un momento añadía una pasada más de los trucos.
+
+## azahar-2127.1.1-camara.patch (3DS)
+
+Hace lo mismo que `patches/azahar-2127.1-camara.patch` de Android; solo cambia dónde encaja en `CMakeLists.txt`. Añade `emusoto_camera_image`, que pone lo que ven las cámaras de la consola hasta que llega otra imagen. La llama `EmuCore.m`. Una imagen de la galería se ve entera, con blanco alrededor y nunca del revés, para que se puedan leer los códigos QR. La cámara del iPhone lo llena todo. Va encima de los demás.
+
 ## Comprobaciones y caché
 
 Apple rechaza la app (error 90125) si a un motor le falta `LC_ENCRYPTION_INFO`. `scripts/comprobar_motor.py` lo mira en los cuatro motores antes de compilar la app, y `compilar_azahar.sh` lo prueba con una biblioteca mínima antes de compilar Azahar.
@@ -54,4 +66,4 @@ En Android el 3D en HD lo dibuja la gráfica con OpenGL. En iPhone OpenGL está 
 - Desde ×2, `GPU_SoftHD.cpp` vuelve a dibujar los mismos polígonos a más resolución en hasta cuatro hilos aparte y los pone entre las capas 2D de cada línea.
 - La opción es `melonds_software_resolution` (de 1 a 4) y se puede cambiar jugando. La imagen pasa a medir 256×384 por esas veces.
 - Los juegos con 3D en las dos pantallas a la vez se quedan a la resolución normal: dibujan una en cada imagen y enseñan una captura de la otra, y si no, las dos parpadearían.
-- Los dibujos 2D no cambian, como en Android.
+- El motor no cambia los dibujos 2D. Los redibuja la app después, sobre la imagen ya terminada, con «Mejorar los dibujos» (`EmuFiltroDibujosDS` en `EmuFiltros.c`, el mismo filtro que HdShader en Android). Las texturas del 3D no se suavizan en iPhone.

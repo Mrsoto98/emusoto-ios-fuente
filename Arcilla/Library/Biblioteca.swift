@@ -41,7 +41,8 @@ enum Juegos {
     /// Copia un juego elegido en Archivos a la carpeta de la app. Si es un .zip o un .7z, saca el juego de dentro.
     /// Tarda con juegos grandes: llamar fuera del hilo principal. Devuelve los nombres añadidos.
     /// `alDescomprimir` recibe cuánto lleva, que cambia solo, y nada al acabar.
-    static func importar(_ origen: URL, alDescomprimir: (Progress?) -> Void = { _ in }) throws -> [String] {
+    /// - Parameter como: con qué nombre se queda, si no es el suyo
+    static func importar(_ origen: URL, como: String? = nil, alDescomprimir: (Progress?) -> Void = { _ in }) throws -> [String] {
         let acceso = origen.startAccessingSecurityScopedResource()
         defer { if acceso { origen.stopAccessingSecurityScopedResource() } }
 
@@ -49,7 +50,7 @@ enum Juegos {
         var resultado: Result<[String], Error> = .success([])
         var errorCoordinar: NSError?
         NSFileCoordinator().coordinate(readingItemAt: origen, options: [.withoutChanges], error: &errorCoordinar) { url in
-            resultado = Result { try importarYa(url, nombre: origen.lastPathComponent, alDescomprimir) }
+            resultado = Result { try importarYa(url, nombre: como ?? origen.lastPathComponent, alDescomprimir) }
         }
         if let errorCoordinar { throw errorCoordinar }
         return try resultado.get()
@@ -307,10 +308,17 @@ struct Biblioteca: View {
     }
 }
 
+/// Dónde está cada cartucho en la pantalla. No es un estado: cambiar no tiene que volver a pintar la estantería.
+final class SitiosEstante {
+    var cartuchos: [URL: CGRect] = [:]
+}
+
 /// Un juego que se va a abrir. Desde «Seguir» vuelve solo a donde se dejó.
 private struct Entrada: Identifiable {
     let juego: Juego
     var continuar = false
+    /// Antes hay que soplar el cartucho
+    var soplido: SitioSoplido?
     var id: URL { juego.id }
 }
 
@@ -346,13 +354,14 @@ struct Estanteria: View {
 
     @AppStorage("graficos3ds") private var graficos = EmuGraficos.vulkan.rawValue
     @Environment(\.colorScheme) private var esquema
-    @AppStorage("marcoJuegos") private var marco = Marcos.cartucho
+    @AppStorage("marcoJuegos") private var marco = Marcos.inicial
     @AppStorage(OrdenEstante.clave) private var orden = OrdenEstante.consola
 
     @Environment(\.scenePhase) private var fase
     @State private var juegos: [Juego] = []
     @State private var importando = false
     @State private var jugando: Entrada?
+    @State private var sitios = SitiosEstante()
     @State private var elegido: Juego?
     @State private var aviso: String?
     @State private var copiando = false
@@ -431,11 +440,13 @@ struct Estanteria: View {
                     } else if !buscando {
                         pista("Mantén pulsado un juego para ver sus ajustes.")
                     }
+                    if !buscando { BotonTraer(colores: colores, alCerrar: recargar) }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.immediately)
             if copiando {
                 MensajeArcilla(titulo: "Preparando tu juego…",
                                texto: T(descomprimiendo == nil ? "Lo estoy copiando a la app. Los de 3DS son grandes y pueden tardar un minuto."
@@ -476,15 +487,19 @@ struct Estanteria: View {
             }
         }
         .fullScreenCover(item: $jugando) { entrada in
-            Partida(juego: entrada.juego, graficos: EmuGraficos(rawValue: graficos) ?? .vulkan, continuar: entrada.continuar) {
-                jugando = nil
-                recargar()
+            PartidaConSoplido(juego: entrada.juego, sitio: entrada.soplido, marco: marco) {
+                Partida(juego: entrada.juego, graficos: EmuGraficos(rawValue: graficos) ?? .vulkan, continuar: entrada.continuar) {
+                    jugando = nil
+                    recargar()
+                }
+            } alCancelar: {
+                sinAnimar { jugando = nil }
             }
         }
         .sheet(item: $elegido) { juego in
             FichaJuego(juego: juego, marco: marco, colores: colores) {
                 elegido = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { jugando = Entrada(juego: juego) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { abrir(juego) }
             } alBorrar: {
                 elegido = nil
                 try? FileManager.default.removeItem(at: juego.url)
@@ -502,10 +517,23 @@ struct Estanteria: View {
 
     private func enEstante(_ lista: [Juego]) -> some View {
         ForEach(lista) { juego in
-            JuegoEnEstante(juego: juego, marco: marco, colores: colores)
-                .onTapGesture { Vibracion.toque(); jugando = Entrada(juego: juego) }
+            JuegoEnEstante(juego: juego, marco: marco, colores: colores, sitios: sitios)
+                .onTapGesture { Vibracion.toque(); abrir(juego, desde: sitios.cartuchos[juego.url]) }
                 .onLongPressGesture { Vibracion.toque(); elegido = juego }
         }
+    }
+
+    /// - Parameter desde: dónde está su cartucho, si se ha tocado en la estantería
+    private func abrir(_ juego: Juego, desde: CGRect? = nil) {
+        guard !Soplido.falla else { return jugando = Entrada(juego: juego) }
+        // Sin la subida de siempre: el cartucho sale de su sitio de la estantería
+        sinAnimar { jugando = Entrada(juego: juego, soplido: SitioSoplido(cartucho: desde)) }
+    }
+
+    private func sinAnimar(_ hacer: () -> Void) {
+        var directo = Transaction()
+        directo.disablesAnimations = true
+        withTransaction(directo, hacer)
     }
 
     private func recargar() {
@@ -635,10 +663,14 @@ struct JuegoEnEstante: View {
     let juego: Juego
     let marco: String
     let colores: ColoresUI
+    let sitios: SitiosEstante
 
     var body: some View {
         VStack(spacing: 9) {
             JuegoEnMarco(juego: juego, marco: marco)
+                .background(GeometryReader { g in
+                    Color.clear.onChange(of: g.frame(in: .global), initial: true) { _, sitio in sitios.cartuchos[juego.url] = sitio }
+                })
             Text(juego.nombre)
                 .font(.system(size: 13, weight: .bold, design: .rounded))
                 .foregroundStyle(colores.texto)
@@ -648,44 +680,24 @@ struct JuegoEnEstante: View {
     }
 }
 
-/// La portada del juego en un cartucho o dentro de uno de los marcos de la consola.
+/// La portada del juego dentro de uno de los marcos de la consola.
 struct JuegoEnMarco: View {
     let juego: Juego
     let marco: String
     /// Cambia cuando el jugador cambia una portada, para volver a leerla en todos los sitios donde sale
     @AppStorage(SelectorPortada.claveCambios) private var cambios = 0
     @State private var imagen: UIImage?
-    @State private var color: ColorCartucho?
 
     var body: some View {
-        Group {
-            if marco == Marcos.cartucho {
-                Cartucho(imagen: imagen, consola: juego.consola, etiqueta: juego.etiqueta, color: color ?? .de(nombre: juego.nombre))
-            } else {
-                enmarcado
-            }
-        }
+        enmarcado
         .task(id: "\(cambios) \(juego.url.path)") {
             let url = juego.url
             // Se ve lo que ya hay mientras llega la portada
-            let (portada, suyo) = await Task.detached(priority: .utility) {
-                let portada = Portadas.portada(de: url)
-                return (portada, Self.color(de: portada))
-            }.value
-            imagen = portada
-            color = suyo
-            let (llegada, suNuevo) = await Task.detached(priority: .utility) {
-                let nueva = await Portadas.descarga(de: url)
-                return (nueva, Self.color(de: nueva))
-            }.value
+            imagen = await Task.detached(priority: .utility) { Portadas.portada(de: url) }.value
+            let llegada = await Task.detached(priority: .utility) { await Portadas.descarga(de: url) }.value
             guard let nueva = llegada, !Task.isCancelled else { return }
             imagen = nueva
-            color = suNuevo
         }
-    }
-
-    private nonisolated static func color(de portada: UIImage?) -> ColorCartucho? {
-        portada?.cgImage.flatMap(ImagenJuego.init).flatMap(ColorCartucho.de)
     }
 
     private var enmarcado: some View {
@@ -823,6 +835,7 @@ struct FichaJuego: View {
                 .tint(Tinta.amber)
                 .padding(.top, 8)
                 .onChange(of: opciones) { _, nuevas in OpcionesJuego.guardar(nuevas, juego: juego) }
+                if SelectorPartidas.sePuede(juego) { SelectorPartidas(juego: juego, colores: colores) }
                 SelectorCarcasaJuego(juego: juego, colores: colores)
                 if juego.consola == .ds {
                     BotonArcilla(cara: colores.tarjeta, canto: colores.borde, accion: { logros = true }) {
@@ -1066,4 +1079,9 @@ struct SelectorCarcasaJuego: View {
         // Si no da tiempo, se pide otra vez al jugar
         if let tema { Task { await descargas.traer(tema) } }
     }
+}
+
+extension UIImage {
+    /// Las portadas descargadas son mucho más grandes que los iconos de los juegos y sin suavizar salen con dientes.
+    var suavizado: Image.Interpolation { size.width > 128 ? .medium : .none }
 }

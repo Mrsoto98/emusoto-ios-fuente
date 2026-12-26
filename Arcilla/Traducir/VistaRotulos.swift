@@ -147,6 +147,8 @@ struct VistaRotulos: UIViewRepresentable {
 /// Cómo va la traducción del juego entero (TranslationProgress en Android).
 struct PanelTraduciendo: View {
     @ObservedObject var traductor: TraductorEnVivo
+    /// En la 3DS y la PSP no es que el juego sea raro: casi nunca se pueden sacar
+    let conGPU: Bool
     let alJugar: () -> Void
     let alCancelar: () -> Void
     @AppStorage("estilo") private var estiloId = EstiloArte.clay.rawValue
@@ -161,7 +163,7 @@ struct PanelTraduciendo: View {
                        postura: acabado ? .cheer : .fix, colores: colores,
                        principal: (acabado ? "Jugar" : "Jugar mientras tanto", alJugar),
                        secundario: acabado ? nil : ("Cancelar", alCancelar),
-                       extra: acabado ? nil : AnyView(progreso(estado, colores)))
+                       extra: acabado && traductor.idioma == nil ? nil : AnyView(extra(estado, acabado, colores)))
             .ventanaArcilla(vestido?.estilo ?? EstiloArte(rawValue: estiloId) ?? .clay, esquema)
     }
 
@@ -169,10 +171,23 @@ struct PanelTraduciendo: View {
         switch estado {
         case .leyendo: "Buscando los textos dentro del juego…"
         case .descargando: "Descargando el traductor. Solo la primera vez…"
-        case .traduciendo: "Estoy pasando todos los textos del inglés a tu idioma. Tarda unos minutos y solo se hace una vez."
+        case .traduciendo: "Estoy pasando todos los textos a tu idioma. Tarda unos minutos y solo se hace una vez."
         case .listo: "Los diálogos saldrán en tu idioma. Para quitarlo, abre el menú y toca Traducir juego."
+        case .soloPantalla where conGPU: "En esta consola los textos se traducen según salen en la pantalla."
         case .soloPantalla: "Este juego guarda sus textos de una forma que no se puede leer. Los traduciré según salgan en la pantalla, con menos precisión."
         }
+    }
+
+    private func extra(_ estado: TraductorEnVivo.Estado, _ acabado: Bool, _ colores: ColoresUI) -> some View {
+        VStack(spacing: 10) {
+            if let idioma = traductor.idioma {
+                Text(T(idioma == .japones ? "Juego en japonés" : "Juego en inglés"))
+                    .font(.system(size: 14, weight: .heavy, design: .rounded))
+                    .foregroundStyle(colores.texto)
+            }
+            if !acabado { progreso(estado, colores) }
+        }
+        .padding(.bottom, acabado ? 14 : 0)
     }
 
     private func progreso(_ estado: TraductorEnVivo.Estado, _ colores: ColoresUI) -> some View {
@@ -198,82 +213,5 @@ struct PanelTraduciendo: View {
     private func tiempo(_ quedan: Int?) -> String? {
         guard let quedan else { return nil }
         return quedan < 60 ? T("queda menos de un minuto") : String(format: T("quedan unos %d min"), (quedan + 59) / 60)
-    }
-}
-
-/// La foto de las pantallas con la traducción de cada texto encima (TranslationPanel en Android).
-struct PanelTraducirFoto: View {
-    let imagen: ImagenJuego?
-    let alVolver: () -> Void
-    @State private var dibujo: UIImage?
-    @State private var rotulos: [Rotulo]?
-    @State private var descargando = false
-    @State private var fallo: String?
-    @AppStorage("estilo") private var estiloId = EstiloArte.clay.rawValue
-    @Environment(\.aspectoConsola) private var vestido
-    @Environment(\.colorScheme) private var esquema
-
-    var body: some View {
-        let colores = ColoresUI(esquema)
-        VStack(spacing: 10) {
-            HStack {
-                Text(T("Traducir juego")).font(.system(size: 20, weight: .heavy, design: .rounded))
-                Spacer()
-                Button {
-                    Vibracion.toque()
-                    alVolver()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .heavy))
-                        .frame(width: 44, height: 44)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(colores.tarjeta))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(T("Cerrar"))
-            }
-            if let dibujo, let imagen {
-                Image(uiImage: dibujo).resizable().interpolation(.none)
-                    .aspectRatio(CGFloat(imagen.ancho) / CGFloat(imagen.alto), contentMode: .fit)
-                    .overlay {
-                        GeometryReader { g in
-                            VistaRotulos(rotulos: rotulos ?? [], zona: CGRect(origin: .zero, size: g.size))
-                        }
-                    }
-                    .overlay { if rotulos == nil, fallo == nil { ProgressView().tint(.white) } }
-            }
-            if let mensaje {
-                Text(mensaje)
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .foregroundStyle(colores.tenue)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .foregroundStyle(colores.texto)
-        .frame(maxWidth: 420)
-        .ventanaArcilla(vestido?.estilo ?? EstiloArte(rawValue: estiloId) ?? .clay, esquema)
-        .task { await traducir() }
-        .onDisappear { Traductor.cerrar() }
-    }
-
-    private var mensaje: String? {
-        if let fallo { return fallo }
-        guard let rotulos else { return T(descargando ? "Descargando el traductor. Solo la primera vez…" : "Leyendo los textos…") }
-        guard rotulos.isEmpty else { return nil }
-        return T(Traductor.idioma == nil ? "El móvil está en inglés: no hay nada que traducir." : "Aquí no hay textos que traducir.")
-    }
-
-    private func traducir() async {
-        guard let imagen else {
-            rotulos = []
-            return
-        }
-        dibujo = imagen.imagen.map { UIImage(cgImage: $0) }
-        do {
-            let hechos = try await Traductor.traducir(imagen) { descargando = true }
-            rotulos = hechos
-        } catch {
-            if !Task.isCancelled { fallo = Traductor.explicar(error) }
-        }
     }
 }

@@ -18,7 +18,12 @@ struct Componente: Identifiable {
         Componente(nombre: "ZIPFoundation", uso: "Abrir archivos .zip", licencia: "MIT", codigo: "https://github.com/weichsel/ZIPFoundation"),
         Componente(nombre: "LZMA SDK", uso: "Abrir archivos .7z", licencia: "Public domain", codigo: "https://github.com/ip7z/7zip"),
         Componente(nombre: "Bergamot", uso: "Traductor de Firefox", licencia: "MPL-2.0", codigo: "https://github.com/browsermt/bergamot-translator"),
+        Componente(nombre: "IPAdic", uso: "Diccionario de japonés", licencia: "NAIST", codigo: "https://github.com/taku910/mecab"),
+        Componente(nombre: "wordfreq", uso: "Palabras corrientes del japonés", licencia: "CC BY-SA 4.0", codigo: "https://github.com/rspeer/wordfreq"),
         Componente(nombre: "Pixelify Sans", uso: "Letra de las traducciones", licencia: "OFL-1.1", codigo: "https://github.com/eifetx/Pixelify-Sans"),
+        Componente(nombre: "three.js", uso: "Animación 3D del cartucho", licencia: "MIT", codigo: "https://github.com/mrdoob/three.js"),
+        Componente(nombre: "Nunito", uso: "Letra de la animación del cartucho", licencia: "OFL-1.1", codigo: "https://github.com/googlefonts/nunito"),
+        Componente(nombre: "Archivo Black", uso: "Letra de la animación del cartucho", licencia: "OFL-1.1", codigo: "https://github.com/Omnibus-Type/ArchivoBlack"),
         Componente(nombre: "rcheevos", uso: "Logros de RetroAchievements", licencia: "MIT", codigo: "https://github.com/RetroAchievements/rcheevos"),
         Componente(nombre: "libretro", uso: "Conexión con los motores", licencia: "MIT", codigo: "https://github.com/libretro/RetroArch"),
     ]

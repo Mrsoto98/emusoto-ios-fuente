@@ -176,6 +176,7 @@ struct PaginaGrupo: View {
                 .padding(.horizontal, 18)
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .foregroundStyle(colores.texto)
         .tint(Tinta.amber)
@@ -245,7 +246,7 @@ private struct AjustesImagen: View {
             SelectorImagenDS(opciones: valor(.ds), colores: colores)
         }
         ForEach([Consola.gba, .gb]) { c in
-            TarjetaAjuste(String(format: T("Imagen de %@"), c.nombre), "Estos juegos tienen muy pocos píxeles. Así se amplían.", colores: colores) {
+            TarjetaAjuste(String(format: T("Imagen de %@"), c.nombre), "Estos juegos tienen muy pocos píxeles. Así se amplían. «Original» los deja como son, sin mejoras.", colores: colores) {
                 SelectorFiltro(filtro: valor(c).filtro, colores: colores)
             }
         }
@@ -288,11 +289,14 @@ struct TextoRapido: View {
 
 struct TextoDibujos: View {
     let colores: ColoresUI
+    var consola: Consola = .tres
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(T("Mejorar los dibujos"))
-            Text(T("Redibuja caras, letras y superficies con más detalle. Funciona desde ×2 y sin el modo rápido."))
+            Text(consola == .ds
+                ? T("Redibuja personajes, letras y menús sin escalones de píxel. Funciona desde ×2.")
+                : T("Redibuja caras, letras y superficies con más detalle. Funciona desde ×2 y sin el modo rápido."))
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(colores.tenue)
         }
@@ -343,7 +347,7 @@ struct SelectorCalidad: View {
     }
 }
 
-/// La DS: el 3D en HD o, con la calidad de la consola, un filtro.
+/// La DS: el 3D en HD, los dibujos y, con la calidad de la consola, un filtro.
 struct SelectorImagenDS: View {
     @Binding var opciones: OpcionesJuego
     let colores: ColoresUI
@@ -351,41 +355,44 @@ struct SelectorImagenDS: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             SelectorCalidad(calidad: $opciones.calidadDS, recomendada: PotenciaMovil.calidad(.ds), colores: colores)
-            Text(T("Solo mejora lo que el juego dibuja en 3D. Si un juego va lento o el móvil se calienta, bájala."))
+            Text(T("Mejora lo que el juego dibuja en 3D. Si un juego va lento o el móvil se calienta, bájala."))
                 .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .foregroundStyle(colores.tenue)
                 .fixedSize(horizontal: false, vertical: true)
+            Toggle(isOn: $opciones.dibujos) { TextoDibujos(colores: colores, consola: .ds) }
             if opciones.calidadDS == 1 { SelectorFiltro(filtro: $opciones.filtro, colores: colores) }
         }
     }
 }
 
-/// Los cuatro filtros, de dos en dos.
+/// Los cuatro filtros, de dos en dos. «Original» es la imagen de la consola sin tocar.
 struct SelectorFiltro: View {
     @Binding var filtro: FiltroImagen
     let colores: ColoresUI
 
     var body: some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-            ForEach(FiltroImagen.allCases) { f in
-                let elegido = filtro == f
-                Button {
-                    Vibracion.toque()
-                    filtro = f
-                } label: {
-                    Text(f.nombre)
-                        .font(.system(size: 14, weight: .heavy, design: .rounded))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .foregroundStyle(elegido ? Tinta.ink : colores.texto)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .padding(.horizontal, 6)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(elegido ? Tinta.amber : colores.borde.opacity(0.45)))
-                }
-                .buttonStyle(.plain)
-            }
+            ForEach(FiltroImagen.allCases) { f in boton(f) }
         }
+    }
+
+    private func boton(_ f: FiltroImagen) -> some View {
+        let elegido = filtro == f
+        return Button {
+            Vibracion.toque()
+            filtro = f
+        } label: {
+            Text(f.nombre)
+                .font(.system(size: 14, weight: .heavy, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .foregroundStyle(elegido ? Tinta.ink : colores.texto)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .padding(.horizontal, 6)
+                .background(RoundedRectangle(cornerRadius: 14).fill(elegido ? Tinta.amber : colores.borde.opacity(0.45)))
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -449,6 +456,8 @@ private struct AjustesPartidas: View {
         TarjetaAjuste("Tus partidas", "Se guardan en Archivos → En mi iPhone → emusoto → Partidas. Puedes copiarlas para tener una copia de seguridad.", colores: colores) {
             EmptyView()
         }
+        BotonTraer(colores: colores)
+        BotonTraer(colores: colores, paraCopias: true)
     }
 }
 
@@ -519,6 +528,7 @@ private struct AjustesGeneral: View {
     @AppStorage(Preferencias.rebobinar) private var rebobinar = true
     @AppStorage(Preferencias.rebobinarCada) private var cada = 10
     @AppStorage(Preferencias.rebobinarDuracion) private var duracion = 60
+    @AppStorage(Soplido.clave) private var soplido = true
 
     var body: some View {
         TarjetaAjuste("Tema", colores: colores) {
@@ -528,6 +538,9 @@ private struct AjustesGeneral: View {
             BotonAjuste("Cambiar idioma", "globe") {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
             }
+        }
+        TarjetaAjuste("Soplar el cartucho", "Al abrir un juego, limpia su cartucho soplando al micrófono. Si lo desactivas, el cartucho entra directamente en la consola.", colores: colores) {
+            Toggle(T("Soplar antes de jugar"), isOn: $soplido)
         }
         TarjetaAjuste("Velocidad al acelerar", "Lo rápido que va el juego con el botón de acelerar. Si el móvil no llega, irá a lo que pueda.", colores: colores) {
             SelectorFichas(valor: $velocidad, opciones: Preferencias.velocidades.map { ($0, Preferencias.nombreVelocidad($0)) },

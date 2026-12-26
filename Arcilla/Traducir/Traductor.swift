@@ -1,6 +1,6 @@
 import Foundation
 
-/// Traduce del inglés al idioma del móvil, en el propio móvil (GameTranslator.kt en Android).
+/// Traduce del inglés y del japonés al idioma del móvil, en el propio móvil (GameTranslator.kt en Android).
 @MainActor
 enum Traductor {
     private static var firefox: TraductorFirefox?
@@ -10,6 +10,13 @@ enum Traductor {
     private static var hechas: [String: String] = [:]
     private static var orden: [String] = []
     private static let maximo = 400
+    /// Se prepara la primera vez que hace falta
+    private static var japones: TextosJapones?
+    private static var abriendoJapones: Task<Void, Error>?
+    private static let delJapones = TraductorFirefox.Par(de: "ja", a: "en")
+
+    /// Los textos en japonés hay que traducirlos. Quien tiene el móvil en japonés no lo necesita
+    static var leeJapones: Bool { idioma != "ja" }
 
     /// nil si el móvil está en inglés
     static var idioma: String? {
@@ -20,7 +27,7 @@ enum Traductor {
     /// Hay que llamarlo antes de traducir
     static func preparar(alDescargar: @escaping @MainActor () -> Void = {}) async throws {
         guard let idioma, firefox?.abierto != true else { return }
-        let tarea = abriendo ?? Task { try await TraductorFirefox.abrir(idioma, alDescargar: alDescargar) }
+        let tarea = abriendo ?? Task { try await TraductorFirefox.abrir(.init(de: "en", a: idioma), alDescargar: alDescargar) }
         abriendo = tarea
         defer { if abriendo == tarea { abriendo = nil } }
         let nuevo = try await tarea.value
@@ -32,10 +39,24 @@ enum Traductor {
         firefox = nuevo
     }
 
+    /// Hay que llamarlo antes de traducir un texto en japonés
+    static func prepararJapones(alDescargar: @escaping @MainActor () -> Void = {}) async throws {
+        try await preparar(alDescargar: alDescargar)
+        if japones == nil { japones = await Task.detached(priority: .userInitiated) { TextosJapones.abrir() }.value }
+        guard japones != nil else { throw TraductorFirefox.Fallo.motor("kanji") }
+        guard let firefox, !firefox.pares.contains(delJapones) else { return }
+        let tarea = abriendoJapones ?? Task { try await firefox.anadir(delJapones, alDescargar: alDescargar) }
+        abriendoJapones = tarea
+        defer { if abriendoJapones == tarea { abriendoJapones = nil } }
+        try await tarea.value
+    }
+
     /// Libera la memoria. Hay que volver a prepararlo antes de traducir
     static func cerrar() {
         abriendo?.cancel()
         abriendo = nil
+        abriendoJapones?.cancel()
+        abriendoJapones = nil
         firefox?.cerrar()
         firefox = nil
     }
@@ -51,19 +72,9 @@ enum Traductor {
         var vistos = Set<String>()
         let faltan = textos.filter { listas[$0] == nil && vistos.insert($0).inserted }
         if !faltan.isEmpty {
-            let ingles = faltan.map(NombresJuego.paraTraducir)
-            let resultados: [String]
-            do {
-                try await preparar()
-                guard let firefox else { return textos }
-                resultados = try await firefox.traducir(ingles)
-            } catch TraductorFirefox.Fallo.cerrado {
-                // iOS lo cierra a veces si falta memoria. Se abre otra vez, si es que todavía hace falta
-                try Task.checkCancellation()
-                try await preparar()
-                guard let firefox else { return textos }
-                resultados = try await firefox.traducir(ingles)
-            }
+            guard let idioma else { return textos }
+            let ingles = try await alIngles(faltan)
+            let resultados = try await pedir(.init(de: "en", a: idioma), faltan.map { NombresJuego.paraTraducir(ingles[$0] ?? $0) })
             for (texto, resultado) in zip(faltan, resultados) {
                 let pulido = idioma == "es" ? NombresJuego.pulirEspanol(resultado) : resultado
                 let hecha = NombresJuego.deVuelta(texto, pulido)
@@ -75,14 +86,34 @@ enum Traductor {
         return textos.map { listas[$0] ?? $0 }
     }
 
-    /// Todos los textos de una imagen, traducidos y listos para pintarse
-    static func traducir(_ imagen: ImagenJuego, alDescargar: @escaping @MainActor () -> Void) async throws -> [Rotulo] {
-        guard idioma != nil else { return [] }
-        let bloques = try await imagen.leerTextos()
-        guard !bloques.isEmpty else { return [] }
-        try await preparar(alDescargar: alDescargar)
-        let traducciones = try await traducir(bloques.map(\.texto))
-        return zip(bloques, traducciones).map { Rotulo(imagen, caja: $0.caja, filas: $0.lineas.count, texto: $1) }
+    /// Los que están en japonés, en inglés
+    private static func alIngles(_ textos: [String]) async throws -> [String: String] {
+        let suyos = textos.filter(Japones.esta)
+        guard !suyos.isEmpty, let japones else { return [:] }
+        let frases = await Task.detached(priority: .userInitiated) { suyos.map(japones.paraTraducir) }.value
+        // Los puntos y las marcas que van solos no son para el traductor
+        var vistas = Set<String>()
+        let todas = frases.joined().filter { $0.contains(where: \.isLetter) && vistas.insert($0).inserted }
+        guard !todas.isEmpty else { return [:] }
+        let hechas = Dictionary(uniqueKeysWithValues: zip(todas, try await pedir(delJapones, todas)))
+        return zip(suyos, frases).reduce(into: [:]) { listas, par in
+            listas[par.0] = japones.deVuelta(par.0, par.1.map { hechas[$0] ?? Japones.marcasNormales($0) })
+        }
+    }
+
+    private static func pedir(_ par: TraductorFirefox.Par, _ textos: [String]) async throws -> [String] {
+        func pedirlo() async throws -> [String] {
+            if par == delJapones { try await prepararJapones() } else { try await preparar() }
+            guard let firefox else { throw CancellationError() }
+            return try await firefox.traducir(par, textos)
+        }
+        do {
+            return try await pedirlo()
+        } catch TraductorFirefox.Fallo.cerrado {
+            // iOS lo cierra a veces si falta memoria. Se abre otra vez, si es que todavía hace falta
+            try Task.checkCancellation()
+            return try await pedirlo()
+        }
     }
 
     /// Qué se le dice a quien juega. La conexión solo tiene la culpa si falla la descarga

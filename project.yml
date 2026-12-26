@@ -65,6 +65,10 @@ targets:
       - path: Arcilla/Resources/Traductor
         type: folder
         buildPhase: resources
+      # La animación de soplar el cartucho de GBA. La hace arte/soplido de emesoto, igual para las dos apps
+      - path: Arcilla/Resources/Soplido
+        type: folder
+        buildPhase: resources
       # Lo que Apple pide declarar para publicar
       - path: Arcilla/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -157,7 +161,9 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         # Para los juegos de DS que piden soplar o hablar. Traducido en InfoPlist.strings (scripts/traducciones.py)
-        NSMicrophoneUsageDescription: "Para los juegos de DS que te piden soplar o hablar. El sonido solo lo usa el juego: no se graba ni se envía."
+        NSMicrophoneUsageDescription: "Para soplar el cartucho de los juegos de GBA y para los juegos de DS que te piden soplar o hablar. El sonido no se graba ni se envía."
+        # «Cámara» en los juegos de 3DS
+        NSCameraUsageDescription: "Para que las cámaras de la 3DS vean lo mismo que las de tu iPhone. Las imágenes solo las usa el juego: no se envían."
         # «Jugar juntos»: las salas de DS y 3DS que hay en la misma wifi
         NSLocalNetworkUsageDescription: "Para jugar juntos con otros móviles de tu Wi-Fi, en los juegos de DS y 3DS."
         NSBonjourServices:

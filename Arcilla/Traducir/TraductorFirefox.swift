@@ -4,9 +4,17 @@ import UIKit
 import WebKit
 
 /// El traductor de Firefox, que trabaja en el propio móvil (FirefoxTranslator.kt en Android). Su motor está hecho para páginas
-/// web, así que va dentro de una que no se ve. El diccionario del idioma se baja de Mozilla la primera vez (unos 25 MB).
+/// web, así que va dentro de una que no se ve. El diccionario de cada par de idiomas se baja de Mozilla la primera vez (unos 25 MB,
+/// y 40 MB el del japonés).
 @MainActor
 final class TraductorFirefox: NSObject {
+    /// Los idiomas de un diccionario, como «en-es»
+    struct Par: Hashable, Sendable, CustomStringConvertible {
+        let de: String
+        let a: String
+        var description: String { "\(de)-\(a)" }
+    }
+
     enum Fallo: Error {
         /// No se ha podido bajar el diccionario
         case descarga
@@ -25,30 +33,45 @@ final class TraductorFirefox: NSObject {
     /// La carga de la página; las traducciones van del 1 en adelante
     private static let carga = 0
 
-    private let carpeta: URL
+    /// Los que ya puede traducir
+    private(set) var pares = Set<Par>()
     private var web: WKWebView?
     private var esperando: [Int: CheckedContinuation<[String], Error>] = [:]
     private var ultimo = 0
     var abierto: Bool { web != nil }
 
-    private init(_ carpeta: URL) { self.carpeta = carpeta }
+    /// Las primeras versiones solo tenían los diccionarios del inglés, y los guardaban sin decirlo
+    fileprivate nonisolated static func carpeta(_ par: Par) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(par.de == "en" ? "Traductor/\(par.a)" : "Traductor/\(par)", isDirectory: true)
+    }
 
-    static func abrir(_ idioma: String, alDescargar: @MainActor () -> Void) async throws -> TraductorFirefox {
-        let carpeta = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Traductor/\(idioma)", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: carpeta.appendingPathComponent("model").path) {
-            alDescargar()
-            try await descargar(idioma, en: carpeta)
-        }
-        let nuevo = TraductorFirefox(carpeta)
+    static func abrir(_ par: Par, alDescargar: @MainActor () -> Void) async throws -> TraductorFirefox {
+        try await tener(par, alDescargar)
+        let nuevo = TraductorFirefox()
         do {
             try Task.checkCancellation()
-            try await nuevo.cargar()
+            try await nuevo.abrirPagina()
+            try await nuevo.cargar(par)
         } catch {
             nuevo.cerrar()
             throw error
         }
         return nuevo
+    }
+
+    /// Otro diccionario, en la misma página
+    func anadir(_ par: Par, alDescargar: @MainActor () -> Void) async throws {
+        try await Self.tener(par, alDescargar)
+        try Task.checkCancellation()
+        try await cargar(par)
+    }
+
+    private static func tener(_ par: Par, _ alDescargar: @MainActor () -> Void) async throws {
+        let carpeta = Self.carpeta(par)
+        guard !FileManager.default.fileExists(atPath: carpeta.appendingPathComponent("model").path) else { return }
+        alDescargar()
+        try await descargar(par, en: carpeta)
     }
 
     /// Gasta mucha memoria: se cierra cuando no hace falta
@@ -60,7 +83,7 @@ final class TraductorFirefox: NSObject {
         fallarTodo(Fallo.cerrado)
     }
 
-    func traducir(_ textos: [String]) async throws -> [String] {
+    func traducir(_ par: Par, _ textos: [String]) async throws -> [String] {
         guard abierto else { throw Fallo.cerrado }
         ultimo += 1
         let id = ultimo
@@ -69,14 +92,23 @@ final class TraductorFirefox: NSObject {
         }
         // En JavaScript estos dos acaban la línea, aunque vayan entre comillas
         let segura = lista.replacingOccurrences(of: "\u{2028}", with: " ").replacingOccurrences(of: "\u{2029}", with: " ")
-        let hechas = try await respuesta(id) { $0.evaluateJavaScript("translate(\(id), \(segura)); 0", completionHandler: nil) }
+        let hechas = try await respuesta(id) { $0.evaluateJavaScript("translate(\(id), '\(par)', \(segura)); 0", completionHandler: nil) }
         guard hechas.count == textos.count else { throw Fallo.motor("respuesta") }
         return hechas
     }
 
-    private func cargar() async throws {
+    private func cargar(_ par: Par) async throws {
+        let carpeta = Self.carpeta(par)
+        let hay = Self.vocabularios.filter { FileManager.default.fileExists(atPath: carpeta.appendingPathComponent($0).path) }
+        let nombres = hay.map { "'\($0)'" }.joined(separator: ",")
+        _ = try await respuesta(Self.carga) { $0.evaluateJavaScript("load('\(par)', [\(nombres)]); 0", completionHandler: nil) }
+        pares.insert(par)
+    }
+
+    /// Todavía sin ningún idioma
+    private func abrirPagina() async throws {
         let ajustes = WKWebViewConfiguration()
-        ajustes.setURLSchemeHandler(ArchivosTraductor(carpeta), forURLScheme: "traductor")
+        ajustes.setURLSchemeHandler(ArchivosTraductor(), forURLScheme: "traductor")
         ajustes.userContentController.add(MensajesTraductor(self), name: "app")
         ajustes.userContentController.addUserScript(WKUserScript(source: """
             window.app = {
@@ -149,9 +181,9 @@ final class TraductorFirefox: NSObject {
         let models: [String: [Modelo]]
     }
 
-    private nonisolated static func descargar(_ idioma: String, en carpeta: URL) async throws {
+    private nonisolated static func descargar(_ par: Par, en carpeta: URL) async throws {
         let catalogo = try JSONDecoder().decode(Catalogo.self, from: Data(contentsOf: try await bajar("db/models.json")))
-        let modelo = catalogo.models["en-\(idioma)"]?.first {
+        let modelo = catalogo.models["\(par)"]?.first {
             guard let estado = $0.releaseStatus else { return false }
             return estado.hasPrefix("Release") && !estado.contains("Desktop")
         }
@@ -194,8 +226,7 @@ final class TraductorFirefox: NSObject {
 
 extension TraductorFirefox: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        let hay = Self.vocabularios.filter { FileManager.default.fileExists(atPath: carpeta.appendingPathComponent($0).path) }
-        webView.evaluateJavaScript("load([\(hay.map { "'\($0)'" }.joined(separator: ","))]); 0", completionHandler: nil)
+        acabar(Self.carga, .success([]))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -219,15 +250,14 @@ private final class MensajesTraductor: NSObject, WKScriptMessageHandler {
 
 /// La página solo puede ver sus propios archivos y los del diccionario.
 private final class ArchivosTraductor: NSObject, WKURLSchemeHandler {
-    private let carpeta: URL
-
-    init(_ carpeta: URL) { self.carpeta = carpeta }
-
     func webView(_ webView: WKWebView, start tarea: WKURLSchemeTask) {
         guard let url = tarea.request.url else { return }
         let nombre = url.lastPathComponent
-        let archivo = url.pathComponents.contains("model") && url.pathComponents.count > 2
-            ? carpeta.appendingPathComponent(nombre)
+        // model/en-es/vocab
+        let trozos = url.pathComponents.filter { $0 != "/" }
+        let idiomas = trozos.count == 3 && trozos[0] == "model" ? trozos[1].split(separator: "-", maxSplits: 1).map(String.init) : []
+        let archivo = idiomas.count == 2
+            ? TraductorFirefox.carpeta(TraductorFirefox.Par(de: idiomas[0], a: idiomas[1])).appendingPathComponent(nombre)
             : Bundle.main.url(forResource: nombre, withExtension: nil, subdirectory: "Traductor")
         let datos = archivo.flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
         let tipo = switch url.pathExtension {

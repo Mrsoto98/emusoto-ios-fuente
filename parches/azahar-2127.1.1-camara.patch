@@ -1,0 +1,397 @@
+diff --git a/src/citra_libretro/CMakeLists.txt b/src/citra_libretro/CMakeLists.txt
+index 56dacb5..53847ff 100644
+--- a/src/citra_libretro/CMakeLists.txt
++++ b/src/citra_libretro/CMakeLists.txt
+@@ -27,6 +27,8 @@ endif()
+ add_library(citra_libretro SHARED
+         citra_libretro.cpp
+         citra_libretro.h
++        phone_camera.cpp
++        phone_camera.h
+         clock.cpp
+         rooms.cpp
+         rooms.h
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index f46c09e..9c1fdfb 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -35,6 +35,7 @@
+ #include "citra_libretro/core_settings.h"
+ #include "citra_libretro/environment.h"
+ #include "citra_libretro/input/input_factory.h"
++#include "citra_libretro/phone_camera.h"
+ #include "citra_libretro/rooms.h"
+ 
+ #include "common/arch.h"
+@@ -96,6 +97,7 @@ void retro_init() {
+ 
+     LibRetro::Input::Init();
+     LibRetro::Rooms::Init();
++    LibRetro::PhoneCamera::Init();
+ }
+ 
+ void retro_deinit() {
+@@ -104,6 +106,7 @@ void retro_deinit() {
+         Core::System::GetInstance().Shutdown();
+     }
+ 
++    LibRetro::PhoneCamera::Shutdown();
+     LibRetro::Rooms::Shutdown();
+     LibRetro::Input::Shutdown();
+ 
+diff --git a/src/citra_libretro/phone_camera.cpp b/src/citra_libretro/phone_camera.cpp
+new file mode 100644
+index 0000000..d65a967
+--- /dev/null
++++ b/src/citra_libretro/phone_camera.cpp
+@@ -0,0 +1,288 @@
++// Copyright Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++// The cameras of the console show the pictures that the frontend gives with emusoto_camera_image,
++// which is not part of libretro. The last picture stays until another one arrives, so a still
++// picture only has to be given once.
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "citra_libretro/phone_camera.h"
++#include "common/settings.h"
++#include "core/frontend/camera/factory.h"
++#include "core/frontend/camera/interface.h"
++#include "core/hle/service/cam/cam.h"
++
++#if defined(_WIN32)
++#define CAMERA_API extern "C" __declspec(dllexport)
++#else
++#define CAMERA_API extern "C" __attribute__((visibility("default")))
++#endif
++
++namespace {
++
++constexpr char FactoryName[] = "emusoto";
++
++struct Picture {
++    std::vector<u8> pixels; ///< RGBA, without padding
++    int width;
++    int height;
++    bool fill; ///< Covers the whole frame, even if its edges are lost. Otherwise it is seen whole
++};
++
++std::mutex picture_mutex;
++std::shared_ptr<const Picture> current_picture;
++
++std::shared_ptr<const Picture> GetPicture() {
++    std::scoped_lock lock{picture_mutex};
++    return current_picture;
++}
++
++struct Color {
++    float r, g, b;
++};
++
++/// For each pixel of the frame, which ones of the picture it takes and how much of each.
++struct Span {
++    int first;
++    std::vector<float> weights;
++};
++
++/// @param scale Pixels of the picture in each one of the frame
++std::vector<Span> MakeSpans(int from, int to, float origin, float scale, int limit) {
++    std::vector<Span> spans;
++    spans.reserve(to - from);
++    // When the picture is made bigger it is still mixed with the next one, so it is not jagged
++    const float radius = std::max(scale, 1.0f) / 2;
++    for (int i = from; i < to; i++) {
++        const float center = (i + 0.5f - origin) * scale;
++        const int first = std::clamp(static_cast<int>(std::floor(center - radius)), 0, limit - 1);
++        const int last = std::clamp(static_cast<int>(std::ceil(center + radius)), first + 1, limit);
++        Span span{first, {}};
++        float total = 0;
++        for (int j = first; j < last; j++) {
++            const float covered =
++                std::min(center + radius, j + 1.0f) - std::max(center - radius, float(j));
++            span.weights.push_back(std::max(covered, 0.0f));
++            total += span.weights.back();
++        }
++        if (total <= 0) {
++            span.weights.assign(1, 1.0f);
++            total = 1;
++        }
++        for (float& weight : span.weights) {
++            weight /= total;
++        }
++        spans.push_back(std::move(span));
++    }
++    return spans;
++}
++
++class PhoneCamera final : public Camera::CameraInterface {
++public:
++    void StartCapture() override {}
++    void StopCapture() override {}
++
++    void SetResolution(const Service::CAM::Resolution& resolution) override {
++        std::scoped_lock lock{mutex};
++        width = resolution.width;
++        height = resolution.height;
++        last_picture = nullptr;
++    }
++
++    void SetFlip(Service::CAM::Flip new_flip) override {
++        std::scoped_lock lock{mutex};
++        flip = new_flip;
++        last_picture = nullptr;
++    }
++
++    void SetEffect(Service::CAM::Effect) override {}
++
++    void SetFormat(Service::CAM::OutputFormat format) override {
++        std::scoped_lock lock{mutex};
++        output_rgb = format == Service::CAM::OutputFormat::RGB565;
++        last_picture = nullptr;
++    }
++
++    void SetFrameRate(Service::CAM::FrameRate) override {}
++
++    void SetVisibleArea(int x0, int y0, int x1, int y1) override {
++        std::scoped_lock lock{mutex};
++        const std::array<int, 4> new_area{x0, y0, x1, y1};
++        if (area != new_area) {
++            area = new_area;
++            last_picture = nullptr;
++        }
++    }
++
++    std::vector<u16> ReceiveFrame() override {
++        std::scoped_lock lock{mutex};
++        const auto picture = GetPicture();
++        if (!picture) {
++            last_picture = nullptr;
++            // Black in each format
++            return std::vector<u16>(width * height, output_rgb ? 0 : 0x8000);
++        }
++        // Most of the time it is a still picture
++        if (picture != last_picture) {
++            last_frame = Convert(Draw(*picture));
++            last_picture = picture;
++        }
++        return last_frame;
++    }
++
++    bool IsPreviewAvailable() override {
++        return true;
++    }
++
++private:
++    std::vector<Color> Draw(const Picture& picture) const {
++        // White around it: it is what the readers of codes expect to find there
++        std::vector<Color> frame(width * height, Color{255, 255, 255});
++        auto [x0, y0, x1, y1] = area;
++        if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || x1 > width || y1 > height) {
++            x0 = y0 = 0;
++            x1 = width;
++            y1 = height;
++        }
++        if (width == 0 || height == 0) {
++            return frame;
++        }
++
++        const float scale_x = static_cast<float>(picture.width) / (x1 - x0);
++        const float scale_y = static_cast<float>(picture.height) / (y1 - y0);
++        // A picture that is seen whole leaves some room, so that its edges are never lost
++        constexpr float Margin = 1.06f;
++        const float scale =
++            picture.fill ? std::min(scale_x, scale_y) : std::max(scale_x, scale_y) * Margin;
++        const float left = (x0 + x1 - picture.width / scale) / 2;
++        const float top = (y0 + y1 - picture.height / scale) / 2;
++        const int first_x = std::clamp(static_cast<int>(std::lround(left)), 0, width);
++        const int last_x = std::clamp(static_cast<int>(std::lround(left + picture.width / scale)),
++                                      first_x, width);
++        const int first_y = std::clamp(static_cast<int>(std::lround(top)), 0, height);
++        const int last_y = std::clamp(static_cast<int>(std::lround(top + picture.height / scale)),
++                                      first_y, height);
++        const auto columns = MakeSpans(first_x, last_x, left, scale, picture.width);
++        const auto rows = MakeSpans(first_y, last_y, top, scale, picture.height);
++
++        // The inner camera is mirrored by default, and a code in a mirror can't be read
++        const bool mirror = picture.fill && (flip == Service::CAM::Flip::Horizontal ||
++                                             flip == Service::CAM::Flip::Reverse);
++        const bool upside_down = picture.fill && (flip == Service::CAM::Flip::Vertical ||
++                                                  flip == Service::CAM::Flip::Reverse);
++        for (int y = first_y; y < last_y; y++) {
++            const Span& row = rows[y - first_y];
++            const int target_y = upside_down ? y0 + y1 - 1 - y : y;
++            if (target_y < 0 || target_y >= height) {
++                continue;
++            }
++            for (int x = first_x; x < last_x; x++) {
++                const Span& column = columns[x - first_x];
++                const int target_x = mirror ? x0 + x1 - 1 - x : x;
++                if (target_x < 0 || target_x >= width) {
++                    continue;
++                }
++                Color color{0, 0, 0};
++                for (std::size_t j = 0; j < row.weights.size(); j++) {
++                    const u8* pixel =
++                        &picture.pixels[((row.first + j) * picture.width + column.first) * 4];
++                    for (const float column_weight : column.weights) {
++                        const float weight = row.weights[j] * column_weight;
++                        color.r += pixel[0] * weight;
++                        color.g += pixel[1] * weight;
++                        color.b += pixel[2] * weight;
++                        pixel += 4;
++                    }
++                }
++                frame[target_y * width + target_x] = color;
++            }
++        }
++        return frame;
++    }
++
++    std::vector<u16> Convert(const std::vector<Color>& colors) const {
++        const auto to_byte = [](float value) {
++            return static_cast<u16>(std::clamp(static_cast<int>(value + 0.5f), 0, 255));
++        };
++        std::vector<u16> frame(colors.size());
++        if (output_rgb) {
++            for (std::size_t i = 0; i < colors.size(); i++) {
++                frame[i] = static_cast<u16>((to_byte(colors[i].r) >> 3 << 11) |
++                                            (to_byte(colors[i].g) >> 2 << 5) |
++                                            (to_byte(colors[i].b) >> 3));
++            }
++            return frame;
++        }
++        // YUV422 with the whole range of BT.601. Every two pixels share the color
++        const auto brightness = [](const Color& c) {
++            return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
++        };
++        for (std::size_t i = 0; i + 1 < colors.size(); i += 2) {
++            const Color& a = colors[i];
++            const Color& b = colors[i + 1];
++            const Color c{(a.r + b.r) / 2, (a.g + b.g) / 2, (a.b + b.b) / 2};
++            const float u = -0.1687f * c.r - 0.3313f * c.g + 0.5f * c.b + 128;
++            const float v = 0.5f * c.r - 0.4187f * c.g - 0.0813f * c.b + 128;
++            frame[i] = static_cast<u16>(to_byte(brightness(a)) | to_byte(u) << 8);
++            frame[i + 1] = static_cast<u16>(to_byte(brightness(b)) | to_byte(v) << 8);
++        }
++        return frame;
++    }
++
++    std::mutex mutex;
++    int width = 0;
++    int height = 0;
++    std::array<int, 4> area{};
++    Service::CAM::Flip flip = Service::CAM::Flip::NoFlip;
++    bool output_rgb = false;
++    std::shared_ptr<const Picture> last_picture;
++    std::vector<u16> last_frame;
++};
++
++class PhoneCameraFactory final : public Camera::CameraFactory {
++public:
++    std::unique_ptr<Camera::CameraInterface> Create(const std::string&,
++                                                    const Service::CAM::Flip&) override {
++        return std::make_unique<PhoneCamera>();
++    }
++};
++
++} // namespace
++
++namespace LibRetro::PhoneCamera {
++
++void Init() {
++    Camera::RegisterFactory(FactoryName, std::make_unique<PhoneCameraFactory>());
++    Settings::values.camera_name.fill(FactoryName);
++}
++
++void Shutdown() {
++    std::scoped_lock lock{picture_mutex};
++    current_picture = nullptr;
++}
++
++} // namespace LibRetro::PhoneCamera
++
++/// Shows a picture in all the cameras of the console. It is copied, and it can be called from any
++/// thread.
++/// @param rgba width * height * 4 bytes, or null to turn the cameras off
++/// @param fill Not 0 to cover the whole frame, as a real camera does. 0 to see the picture whole
++CAMERA_API void emusoto_camera_image(const uint8_t* rgba, int width, int height, int fill) {
++    std::shared_ptr<const Picture> picture;
++    if (rgba && width > 0 && height > 0) {
++        const std::size_t size = static_cast<std::size_t>(width) * height * 4;
++        picture = std::make_shared<Picture>(
++            Picture{std::vector<u8>(rgba, rgba + size), width, height, fill != 0});
++    }
++    std::scoped_lock lock{picture_mutex};
++    current_picture = std::move(picture);
++}
+diff --git a/src/citra_libretro/phone_camera.h b/src/citra_libretro/phone_camera.h
+new file mode 100644
+index 0000000..5707a58
+--- /dev/null
++++ b/src/citra_libretro/phone_camera.h
+@@ -0,0 +1,13 @@
++// Copyright Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++#pragma once
++
++namespace LibRetro::PhoneCamera {
++
++/// It has to be ready before the game is loaded, which is when the console opens its cameras.
++void Init();
++void Shutdown();
++
++} // namespace LibRetro::PhoneCamera
+diff --git a/src/core/frontend/camera/interface.h b/src/core/frontend/camera/interface.h
+index 217ecb1..47000fc 100644
+--- a/src/core/frontend/camera/interface.h
++++ b/src/core/frontend/camera/interface.h
+@@ -59,6 +59,12 @@ public:
+      */
+     virtual void SetFrameRate(Service::CAM::FrameRate frame_rate) = 0;
+ 
++    /**
++     * Tells which part of the frame the game is going to keep. The frame must still be whole.
++     * @param x0,y0,x1,y1 Edges of that part, in pixels
++     */
++    virtual void SetVisibleArea(int x0, int y0, int x1, int y1) {}
++
+     /**
+      * Receives a frame from the camera.
+      * This function should be only called between a StartCapture call and a StopCapture call.
+diff --git a/src/core/hle/service/cam/cam.cpp b/src/core/hle/service/cam/cam.cpp
+index 6283dfd..5ffcd4a 100644
+--- a/src/core/hle/service/cam/cam.cpp
++++ b/src/core/hle/service/cam/cam.cpp
+@@ -194,6 +194,12 @@ void Module::StartReceiving(int port_id) {
+             LoadCameraImplementation(camera, port.camera_id);
+             camera.impl->StartCapture();
+         }
++        const auto& resolution = camera.contexts[camera.current_context].resolution;
++        if (port.is_trimming) {
++            camera.impl->SetVisibleArea(port.x0, port.y0, port.x1, port.y1);
++        } else {
++            camera.impl->SetVisibleArea(0, 0, resolution.width, resolution.height);
++        }
+         return camera.impl->ReceiveFrame();
+     });
+ 
+diff --git a/src/citra_libretro/libretro.osx.def b/src/citra_libretro/libretro.osx.def
+index d2f7cff..acb9371 100644
+--- a/src/citra_libretro/libretro.osx.def
++++ b/src/citra_libretro/libretro.osx.def
+@@ -30,3 +30,4 @@ _emusoto_room_join
+ _emusoto_room_leave
+ _emusoto_room_members
+ _emusoto_clock_sync
++_emusoto_camera_image

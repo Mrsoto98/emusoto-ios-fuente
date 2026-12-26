@@ -50,6 +50,7 @@ struct EntrarLogros: View {
     @State private var contrasena = ""
     @State private var entrando = false
     @State private var error: String?
+    @FocusState private var enContrasena: Bool
 
     private var listo: Bool { !entrando && !usuario.trimmingCharacters(in: .whitespaces).isEmpty && !contrasena.isEmpty }
 
@@ -57,11 +58,16 @@ struct EntrarLogros: View {
         VStack(alignment: .leading, spacing: 10) {
             TextField(T("Nombre de usuario"), text: $usuario)
                 .textContentType(.username)
+                .submitLabel(.next)
+                .onSubmit { enContrasena = true }
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .modifier(CampoLogros(colores: colores))
             SecureField(T("Contraseña"), text: $contrasena)
                 .textContentType(.password)
+                .focused($enContrasena)
+                .submitLabel(.go)
+                .onSubmit { if listo { entrar() } }
                 .modifier(CampoLogros(colores: colores))
             if let error {
                 Text(error)

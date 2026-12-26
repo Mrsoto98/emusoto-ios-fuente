@@ -9,10 +9,13 @@ enum Arte {
     private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
     static func imagen(_ nombre: String, carpeta: String = "Estilos") -> UIImage? {
-        let clave = "\(carpeta)/\(nombre)" as NSString
+        // La clave de un dibujo de carcasa dice también cómo se estira
+        let suyo = DibujoCarcasa.archivo(nombre)
+        let clave = "\(carpeta)/\(Carcasas.seEstira(carpeta) ? nombre : suyo)" as NSString
         if let hecha = cache.object(forKey: clave) { return hecha }
-        guard let archivo = url(nombre, carpeta: carpeta),
-              let imagen = UIImage(contentsOfFile: archivo.path) else { return nil }
+        guard let archivo = url(suyo, carpeta: carpeta),
+              let original = UIImage(contentsOfFile: archivo.path) else { return nil }
+        let imagen = Carcasas.estirar(original, nombre, carpeta: carpeta)
         cache.setObject(imagen, forKey: clave)
         return imagen
     }

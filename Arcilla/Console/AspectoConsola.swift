@@ -9,6 +9,7 @@ enum ClavesAspecto {
     private static let porDefecto: [String: Any] = [
         color: ColorCarcasa.lila.id, estilo: EstiloArte.clay.rawValue, dibujo: DibujoFondo.lisa.rawValue,
         MaterialCarcasa.clave: MaterialCarcasa.plastic.rawValue, PaletaBotones.clave: PaletaBotones.candy.rawValue,
+        TipoBotones.clave: TipoBotones.rubber.rawValue,
         FotoFondo.clave: 0.0, opacidad: 0.75, tamano: 1.0, lado: false,
     ]
 
@@ -68,7 +69,8 @@ extension PinturaCarcasa {
                        material: MaterialCarcasa(rawValue: ClavesAspecto.valor(MaterialCarcasa.clave, consola)) ?? .plastic,
                        dibujo: DibujoFondo(rawValue: ClavesAspecto.valor(ClavesAspecto.dibujo, consola)) ?? .lisa,
                        estilo: EstiloArte(rawValue: ClavesAspecto.valor(ClavesAspecto.estilo, consola)) ?? .clay,
-                       foto: ClavesAspecto.valor(FotoFondo.clave, consola))
+                       foto: ClavesAspecto.valor(FotoFondo.clave, consola),
+                       botones: TipoBotones(rawValue: ClavesAspecto.valor(TipoBotones.clave, consola)) ?? .rubber)
     }
 }
 

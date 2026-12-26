@@ -14,6 +14,8 @@ struct ColorCarcasa: Identifiable, Hashable {
     let base: UInt32
     let oscuro: UInt32
     let claro: UInt32
+    /// La lámina con sus colores mezclados (Laminas); en ellos `base` es el que los representa donde solo cabe uno. Los lisos no tienen
+    var lamina: String?
 
     static let todos: [ColorCarcasa] = [
         .init(id: "LILAC", base: 0x8B74D6, oscuro: 0x5D4AA3, claro: 0xAB97EA),
@@ -31,7 +33,56 @@ struct ColorCarcasa: Identifiable, Hashable {
         .init(id: "COAL", base: 0x3A3A3F, oscuro: 0x1E1E22, claro: 0x66666D),
     ]
 
+    /// Los que mezclan dos o tres colores (ConsoleShell.mixes en Android). Sus láminas salen de arte/scripts/mkcolores.py, allí.
+    static let mezclas: [ColorCarcasa] = [
+        mezclado("DUEL", 0xE8283C),
+        mezclado("VENOM", 0x7A35D8),
+        mezclado("BUBBLEGUM", 0xFF82BE),
+        mezclado("BLACK_GOLD", 0xE2A832),
+        mezclado("LIGHTNING", 0x1E86FF),
+        mezclado("ICE", 0x5DB5F0),
+        mezclado("NEON", 0xB536F0),
+        mezclado("LAVA", 0xF2571C),
+        mezclado("AURORA", 0x2FCF9C),
+        mezclado("CHAMELEON", 0x12A5A8),
+        mezclado("OCEAN", 0x10A6BC),
+        mezclado("RETRO", 0xF0644B),
+        mezclado("COTTON", 0xF573C4),
+        mezclado("ABYSS", 0x2A62F0),
+        mezclado("GLACIER", 0x3A8FE6),
+        mezclado("ECLIPSE", 0xD648CC),
+    ]
+
     static let lila = todos[0]
+
+    /// Solo lo llevan escrito los mezclados
+    var nombre: String {
+        switch id {
+        case "DUEL": T("Duelo")
+        case "VENOM": T("Veneno")
+        case "BUBBLEGUM": T("Chicle")
+        case "BLACK_GOLD": T("Oro negro")
+        case "LIGHTNING": T("Relámpago")
+        case "ICE": T("Hielo")
+        case "NEON": T("Neón")
+        case "LAVA": T("Lava")
+        case "AURORA": T("Aurora")
+        case "CHAMELEON": T("Camaleón")
+        case "OCEAN": T("Océano")
+        case "RETRO": T("Retro")
+        case "COTTON": T("Algodón")
+        case "ABYSS": T("Abismo")
+        case "GLACIER": T("Glaciar")
+        case "ECLIPSE": T("Eclipse")
+        default: ""
+        }
+    }
+
+    private static func mezclado(_ id: String, _ color: UInt32) -> ColorCarcasa {
+        let liso = propio(color)
+        let archivo = "colour-" + id.lowercased().replacingOccurrences(of: "_", with: "-")
+        return ColorCarcasa(id: id, base: color, oscuro: liso.oscuro, claro: liso.claro, lamina: archivo)
+    }
 
     /// Uno que no está en la lista. Sus luces y sus sombras se calculan (ConsoleShell.custom en Android).
     static func propio(_ color: UInt32) -> ColorCarcasa {
@@ -48,7 +99,7 @@ struct ColorCarcasa: Identifiable, Hashable {
     /// El guardado con ese nombre: uno de la lista o, si empieza por #, uno propio.
     static func de(_ id: String) -> ColorCarcasa {
         if id.hasPrefix("#"), id.count == 7, let color = UInt32(id.dropFirst(), radix: 16) { return propio(color) }
-        return todos.first { $0.id == id } ?? .lila
+        return (todos + mezclas).first { $0.id == id } ?? .lila
     }
 }
 
@@ -82,26 +133,6 @@ enum EstiloArte: String, CaseIterable, Identifiable {
         case .paper: 0.745
         case .pixel: 0.825
         case .glossy: 0.765
-        }
-    }
-
-    /// Dónde va la etiqueta en el cartucho (izquierda, arriba, derecha y abajo), en fracciones suyas (labelArea en Android)
-    var etiquetaCartucho: [CGFloat] {
-        switch self {
-        case .clay: [0.13, 0.125, 0.87, 0.775]
-        case .paper: [0.14, 0.135, 0.855, 0.775]
-        case .pixel: [0.125, 0.14, 0.865, 0.765]
-        case .glossy: [0.16, 0.17, 0.825, 0.77]
-        }
-    }
-
-    /// Lo redondas que son las esquinas
-    var esquina: CGFloat {
-        switch self {
-        case .clay: 18
-        case .paper: 12
-        case .pixel: 3
-        case .glossy: 22
         }
     }
 

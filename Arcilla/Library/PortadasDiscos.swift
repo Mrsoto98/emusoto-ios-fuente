@@ -97,6 +97,9 @@ enum PortadasDiscos {
         }
     }
 
+    /// Los códigos de un juego de PSP, como ULES01505. Su partida va en una carpeta que empieza por el suyo.
+    static func codigosPSP(de juego: URL) -> [String] { codigos(juego, .psp) }
+
     /// Como CTR-P-AMKP, del que solo se usa el final. Se puede leer aunque el juego esté cifrado.
     private static func codigo3DS(_ archivo: FileHandle) -> String? {
         guard let inicio = leer(archivo, 0x100, 0x60) else { return nil }
@@ -109,6 +112,23 @@ enum PortadasDiscos {
         default: return nil
         }
         return texto(bytes.filter { $0 != 0 }).split(separator: "-").last.map(String.init)
+    }
+
+    /// El número de cada juego de 3DS, con el que la consola guarda su partida. Se puede leer aunque el juego esté cifrado.
+    static func titulo3DS(_ juego: URL) -> UInt64? {
+        guard let archivo = try? FileHandle(forReadingFrom: juego) else { return nil }
+        defer { try? archivo.close() }
+        guard let inicio = leer(archivo, 0x100, 0x60) else { return nil }
+        let bytes: [UInt8]
+        switch texto(Array(inicio[0..<4])) {
+        case "NCSD":
+            guard let suyos = leer(archivo, UInt64(u32(inicio, 0x20)) * 0x200 + 0x118, 8) else { return nil }
+            bytes = suyos
+        case "NCCH": bytes = Array(inicio[0x18..<0x20])
+        default: return nil
+        }
+        let numero: UInt64 = UInt64(u32(bytes, 0)) | UInt64(u32(bytes, 4)) << 32
+        return numero == 0 ? nil : numero
     }
 
     private static func codigosPSP(_ archivo: FileHandle, _ tipo: String) -> [String] {

@@ -1,10 +1,40 @@
 import SwiftUI
 
+/// Cuánto tapa el teclado. La pantalla del juego no se mueve con él, así que las ventanas con algo que escribir se apartan solas.
+final class Teclado: ObservableObject {
+    static let comun = Teclado()
+
+    @Published private(set) var alto: CGFloat = 0
+
+    private init() {
+        let avisos = NotificationCenter.default
+        // Vive lo que la app: no hace falta quitar los avisos
+        _ = avisos.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] aviso in
+            guard let marco = aviso.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            MainActor.assumeIsolated { self?.poner(max(0, UIScreen.main.bounds.height - marco.minY)) }
+        }
+        _ = avisos.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.poner(0)
+        }
+    }
+
+    private func poner(_ nuevo: CGFloat) {
+        guard nuevo != alto else { return }
+        withAnimation(.easeOut(duration: 0.25)) { alto = nuevo }
+    }
+
+    @MainActor static func cerrar() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
 /// Ventana de arcilla de lo que se abre desde el menú de pausa: título, botón de cerrar y lo suyo debajo.
 struct PanelJuego<Contenido: View>: View {
     let titulo: String
     /// Lo más alta que puede ser. Sin él, lo que ocupe
     var alto: CGFloat?
+    /// Sin título y más ancha: con el móvil tumbado, el teclado casi no deja sitio
+    var estrecha = false
     let alVolver: () -> Void
     @ViewBuilder let contenido: (ColoresUI) -> Contenido
     @AppStorage("estilo") private var estiloId = EstiloArte.clay.rawValue
@@ -15,20 +45,22 @@ struct PanelJuego<Contenido: View>: View {
         let colores = ColoresUI(esquema)
         let estilo = vestido?.estilo ?? EstiloArte(rawValue: estiloId) ?? .clay
         return VStack(spacing: 12) {
-            HStack {
-                Text(T(titulo)).font(.system(size: 20, weight: .heavy, design: .rounded))
-                Spacer()
-                BotonCuadrado(icono: "xmark", nombre: "Cerrar", colores: colores, accion: alVolver)
+            if !estrecha {
+                HStack {
+                    Text(T(titulo)).font(.system(size: 20, weight: .heavy, design: .rounded))
+                    Spacer()
+                    BotonCuadrado(icono: "xmark", nombre: "Cerrar", colores: colores, accion: alVolver)
+                }
             }
             contenido(colores)
         }
         .foregroundStyle(colores.texto)
         .tint(Tinta.amber)
-        .frame(maxWidth: 400, maxHeight: alto)
+        .frame(maxWidth: estrecha ? 640 : 400, maxHeight: alto)
         .ventanaArcilla(estilo, esquema)
-        // Un toque en la ventana no cierra el menú
+        // Un toque en la ventana no cierra el menú, pero sí el teclado
         .contentShape(Rectangle())
-        .onTapGesture {}
+        .onTapGesture { Teclado.cerrar() }
     }
 }
 

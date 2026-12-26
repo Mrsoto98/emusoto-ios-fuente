@@ -17,14 +17,21 @@ enum Historial {
         todo[juego.url.lastPathComponent]?["segundos"] ?? 0
     }
 
-    /// Al salir de una partida.
-    static func apuntar(_ juego: Juego, desde inicio: Date) {
+    /// Al salir de una partida, y también al dejar de verse la app: iOS la puede cerrar sin volver a avisar.
+    /// - Parameter segundos: lo jugado desde la última vez que se apuntó
+    static func apuntar(_ juego: Juego, segundos: TimeInterval) {
         var t = todo
         var datos = t[juego.url.lastPathComponent] ?? [:]
         datos["ultima"] = Date().timeIntervalSince1970
-        datos["segundos"] = (datos["segundos"] ?? 0) + max(0, Date().timeIntervalSince(inicio))
+        datos["segundos"] = (datos["segundos"] ?? 0) + segundos
         t[juego.url.lastPathComponent] = datos
         todo = t
+    }
+
+    /// Lo que se jugó en otro móvil, al recuperar una copia (CopiaPartidas). Si aquí se ha jugado más, no cambia.
+    static func recuperar(_ juego: Juego, segundos: TimeInterval) {
+        guard segundos > Self.segundos(juego) else { return }
+        todo[juego.url.lastPathComponent, default: [:]]["segundos"] = segundos
     }
 
     /// «12 min jugados», «2 h 5 min jugados» o nada si aún no se ha jugado.
@@ -43,14 +50,17 @@ enum Marcos {
         let nombre: String
     }
 
-    /// Sin marco: un cartucho con los colores de la portada. Es lo primero que se ve, como en Android
-    static let cartucho = "cartucho"
+    /// El de quien no ha elegido ninguno, como en Android
+    static let inicial = "fisico"
 
     static let estilos: [Estilo] = [
-        Estilo(id: cartucho, nombre: T("Cartucho")),
-        Estilo(id: "fisico", nombre: T("Clásico")), Estilo(id: "neon", nombre: T("Neón")), Estilo(id: "arcade", nombre: T("Arcade")),
+        Estilo(id: "fisico", nombre: T("Clásico")), Estilo(id: "original", nombre: T("Original")),
+        Estilo(id: "transparente", nombre: T("Transparente")), Estilo(id: "neon", nombre: T("Neón")), Estilo(id: "arcade", nombre: T("Arcade")),
         Estilo(id: "circuito", nombre: T("Circuito")), Estilo(id: "esmalte", nombre: T("Esmalte")), Estilo(id: "titanio", nombre: T("Titanio")),
     ]
+
+    /// El marco guardado, o el inicial si es uno que ya no está
+    static func valido(_ guardado: String) -> String { estilos.contains { $0.id == guardado } ? guardado : inicial }
 
     private static let zonas: [String: [Double]] = {
         guard let url = Bundle.main.url(forResource: "index", withExtension: "json", subdirectory: "Marcos"),
@@ -62,9 +72,9 @@ enum Marcos {
     static func archivo(_ estilo: String, consola: Consola = .tres) -> String { "\(consola.marco)-\(estilo)" }
 
     /// La Game Boy Color tiene su marco, con su nombre
-    static func archivo(_ estilo: String, juego: Juego) -> String {
-        "\(PortadasGameBoy.modelo(de: juego.url)?.rawValue ?? juego.consola.marco)-\(estilo)"
-    }
+    static func consola(_ juego: Juego) -> String { PortadasGameBoy.modelo(de: juego.url)?.rawValue ?? juego.consola.marco }
+
+    static func archivo(_ estilo: String, juego: Juego) -> String { "\(consola(juego))-\(valido(estilo))" }
 
     static func zona(_ estilo: String, juego: Juego) -> [Double] { zonas[archivo(estilo, juego: juego)] ?? sinZona }
 

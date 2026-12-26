@@ -9,6 +9,20 @@ struct ImagenJuego: @unchecked Sendable {
     let pixeles: [UInt32]
 
     func color(_ x: Int, _ y: Int) -> UInt32 { pixeles[y * ancho + x] & 0xFFFFFF }
+
+    /// Un trozo, de 0 a 1
+    func recorte(_ trozo: CGRect) -> ImagenJuego? {
+        guard ancho > 0, alto > 0 else { return nil }
+        func entre(_ v: CGFloat, _ a: Int, _ b: Int) -> Int { min(max(Int(v.rounded()), a), b) }
+        let x0 = entre(trozo.minX * CGFloat(ancho), 0, ancho), x1 = entre(trozo.maxX * CGFloat(ancho), x0, ancho)
+        let y0 = entre(trozo.minY * CGFloat(alto), 0, alto), y1 = entre(trozo.maxY * CGFloat(alto), y0, alto)
+        guard x1 > x0, y1 > y0 else { return nil }
+        if x1 - x0 == ancho, y1 - y0 == alto { return self }
+        var p: [UInt32] = []
+        p.reserveCapacity((x1 - x0) * (y1 - y0))
+        for y in y0..<y1 { p += pixeles[(y * ancho + x0)..<(y * ancho + x1)] }
+        return ImagenJuego(ancho: x1 - x0, alto: y1 - y0, pixeles: p)
+    }
 }
 
 /// Una traducción que tapa el texto original, con los colores que usa el juego en ese sitio (Caption.kt en Android).
@@ -60,26 +74,49 @@ struct Rotulo: Equatable, Sendable {
         (fondo, tinta) = (colores.fondo, colores.tinta)
     }
 
-    init(_ imagen: ImagenJuego, caja: CGRect, filas: Int, texto: String) {
+    /// `corto`: el original dice lo mismo con la mitad de las letras, como el japonés
+    init(_ imagen: ImagenJuego, caja: CGRect, filas: Int, texto: String, corto: Bool = false) {
         // La que se encuentra mirando la imagen queda muy justa, y se verían alrededor los bordes de las letras
         let margen = caja.height / CGFloat(max(filas, 1)) * 0.18
         self.init(caja: caja.insetBy(dx: -margen, dy: -margen), colores: Self.colores(imagen, caja), filas: filas, texto: texto)
+        if corto { ensanchar(imagen) }
     }
 
     /// Lo mismo, pero línea a línea. El original puede llevar solo sus primeras letras, así que ocupa todo el hueco de su derecha
     init(_ imagen: ImagenJuego, caja: CGRect, masLarga: String, lineas: [Linea]) {
         self.init(imagen, caja: caja, filas: lineas.count, texto: masLarga)
         self.lineas = lineas
+        ensancharDerecha(imagen)
+    }
+
+    /// Ocupa el hueco de su derecha, y si tiene varias líneas, también el de debajo
+    private mutating func ensanchar(_ imagen: ImagenJuego) {
         guard imagen.ancho > 0, imagen.alto > 0 else { return }
-        let arriba = min(max(Int(self.caja.minY * CGFloat(imagen.alto)), 0), imagen.alto - 1)
-        let abajo = min(max(Int(self.caja.maxY * CGFloat(imagen.alto)), arriba + 1), imagen.alto)
-        let claro = Self.luz(fondo)
-        var x = min(max(Int(self.caja.maxX * CGFloat(imagen.ancho)), 0), imagen.ancho)
-        while x < imagen.ancho, (arriba..<abajo).allSatisfy({ abs(Self.luz(imagen.color(x, $0)) - claro) < 24 }) { x += 1 }
+        ensancharDerecha(imagen)
+        guard filas > 1 else { return }
+        let fila = caja.height / CGFloat(filas)
+        let izquierda = min(max(Int(caja.minX * CGFloat(imagen.ancho)), 0), imagen.ancho - 1)
+        let derecha = min(max(Int(caja.maxX * CGFloat(imagen.ancho)), izquierda + 1), imagen.ancho)
+        let limite = min(Int((caja.maxY + fila * 2) * CGFloat(imagen.alto)), imagen.alto)
+        var y = min(max(Int(caja.maxY * CGFloat(imagen.alto)), 0), imagen.alto)
+        while y < limite, (izquierda..<derecha).allSatisfy({ vacio(imagen, $0, y) }) { y += 1 }
+        let abajo = CGFloat(y) / CGFloat(imagen.alto) - fila * 0.2
+        caja.size.height = max(caja.height, abajo - caja.minY)
+        filas = max(filas, Int((caja.height / fila).rounded()))
+    }
+
+    private mutating func ensancharDerecha(_ imagen: ImagenJuego) {
+        guard imagen.ancho > 0, imagen.alto > 0 else { return }
+        let arriba = min(max(Int(caja.minY * CGFloat(imagen.alto)), 0), imagen.alto - 1)
+        let abajo = min(max(Int(caja.maxY * CGFloat(imagen.alto)), arriba + 1), imagen.alto)
+        var x = min(max(Int(caja.maxX * CGFloat(imagen.ancho)), 0), imagen.ancho)
+        while x < imagen.ancho, (arriba..<abajo).allSatisfy({ vacio(imagen, x, $0) }) { x += 1 }
         // Sin llegar al borde mismo
         let derecha = CGFloat(x) / CGFloat(imagen.ancho) - 0.02
-        self.caja.size.width = max(self.caja.width, derecha - self.caja.minX)
+        caja.size.width = max(caja.width, derecha - caja.minX)
     }
+
+    private func vacio(_ imagen: ImagenJuego, _ x: Int, _ y: Int) -> Bool { abs(Self.luz(imagen.color(x, y)) - Self.luz(fondo)) < 24 }
 
     func parecido(a otro: Rotulo) -> Bool {
         texto == otro.texto && lineas?.map(\.escrito) == otro.lineas?.map(\.escrito) && fondo == otro.fondo && filas == otro.filas
@@ -130,6 +167,20 @@ struct TextoLeido: Sendable {
     let lineas: [Linea]
     var caja: CGRect { lineas.dropFirst().reduce(lineas[0].caja) { $0.union($1.caja) } }
     var texto: String { lineas.map(\.texto).joined(separator: " ") }
+
+    /// Algunos juegos dicen cómo se lee cada kanji con letras diminutas encima. Repiten lo que dicen las grandes
+    static func sinLecturas(_ lineas: [Linea]) -> [Linea] {
+        func hayKanji(_ t: String) -> Bool { t.utf16.contains(where: Japones.esKanji) }
+        return lineas.filter { l in
+            if hayKanji(l.texto) { return true }
+            let c = l.caja
+            return !lineas.contains { otra in
+                let g = otra.caja
+                let hueco = g.minY - c.maxY
+                return hayKanji(otra.texto) && c.height < g.height * 0.65 && hueco > -c.height / 2 && hueco < c.height && c.minX < g.maxX && c.maxX > g.minX
+            }
+        }
+    }
 
     /// Las líneas de un mismo párrafo van juntas, porque solo así tienen sentido.
     /// `proporcion`: ancho entre alto de la imagen, para comparar medidas de los dos lados

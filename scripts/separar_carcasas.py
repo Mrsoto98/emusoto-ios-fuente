@@ -3,7 +3,7 @@
 Uso: python3 scripts/separar_carcasas.py
 
 Los dibujos se quedan juntos en Arcilla/Resources/Carcasas, y ahí es donde se añaden o se cambian. Esto crea Generado/, que no está en git:
-  Carcasas/             lo que va dentro: la Clásica, la básica, las miniaturas, las medidas y descargas.json (la versión de cada carcasa)
+  Carcasas/             lo que va dentro: la Clásica, la básica, las miniaturas, «emesoto.es» de cada estilo (nombre/), las medidas y descargas.json (la versión de cada carcasa)
   Descargas/Carcasa-*/  una carpeta por carcasa: dibujos, fondo/, piezas/ y borde/
   descargas.yml         esas carpetas para XcodeGen, cada una con su etiqueta de On-Demand Resources. Las guarda Apple, no van en la app
 """
@@ -20,7 +20,9 @@ def main():
     shutil.rmtree(GENERADO, ignore_errors=True)
     sumas, tamanos = {t: hashlib.sha256() for t in temas}, dict.fromkeys(temas, 0)
     dentro = 0
-    for carpeta in ('', 'fondo', 'piezas', 'borde', 'mini', 'base'):
+    for carpeta in ('', 'fondo', 'piezas', 'borde', 'mini', 'base', 'nombre'):
+        if not os.path.isdir(os.path.join(ORIGEN, carpeta)):
+            continue  # borde/ solo existe si hay algún estilo dibujado con borde
         for archivo in sorted(os.listdir(os.path.join(ORIGEN, carpeta))):
             de = os.path.join(ORIGEN, carpeta, archivo)
             if not os.path.isfile(de):

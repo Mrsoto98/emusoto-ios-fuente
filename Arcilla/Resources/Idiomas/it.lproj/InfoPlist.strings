@@ -1,2 +1,3 @@
-"NSMicrophoneUsageDescription" = "Per i giochi DS che ti chiedono di soffiare o parlare. L'audio lo usa solo il gioco: non viene registrato né inviato.";
+"NSMicrophoneUsageDescription" = "Per soffiare sulla cartuccia dei giochi GBA e per i giochi DS che ti chiedono di soffiare o parlare. L'audio non viene registrato né inviato.";
 "NSLocalNetworkUsageDescription" = "Per giocare insieme ad altri telefoni della tua rete Wi-Fi, nei giochi DS e 3DS.";
+"NSCameraUsageDescription" = "Perché le fotocamere del 3DS vedano la stessa cosa di quelle del tuo iPhone. Le immagini le usa solo il gioco: non vengono inviate.";

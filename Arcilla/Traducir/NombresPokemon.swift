@@ -4,6 +4,7 @@ import Foundation
 /// son los mismos (PokemonNames.kt en Android).
 enum NombresPokemon {
     static func alEspanol(_ nombre: String) -> String? {
+        if Japones.esta(en: nombre) { return PalabrasJapones.cosa(nombre) }
         guard let hallado = espanol[clave(nombre)] else { return nil }
         // Los juegos antiguos los escriben en mayúsculas, menos la é de «POKé»
         return nombre.contains { $0.isLowercase && $0 != "é" } ? hallado : hallado.uppercased()

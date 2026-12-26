@@ -149,6 +149,9 @@ struct PanelTrucos: View {
     let juego: Juego
     let alVolver: () -> Void
     @AppStorage(Preferencias.trucos) private var activos = true
+    @ObservedObject private var teclado = Teclado.comun
+    @Environment(\.verticalSizeClass) private var altura
+    @FocusState private var campo: Campo?
     @State private var trucos: [Truco] = []
     @State private var nombre = ""
     @State private var codigo = ""
@@ -160,11 +163,16 @@ struct PanelTrucos: View {
     @State private var carpetas: [BaseTrucos.Carpeta] = []
     @State private var viendoBase = false
 
+    private enum Campo: Hashable { case nombre, codigo }
+
+    /// Escribiendo con el móvil tumbado
+    private var estrecho: Bool { escribiendo && teclado.alto > 0 && altura == .compact }
+
     /// Sin nada que deslizar, la ventana mide lo que ocupa
     private var alto: CGFloat? { !activos || trucos.isEmpty && !escribiendo && !viendoBase ? nil : 540 }
 
     var body: some View {
-        PanelJuego(titulo: "Trucos", alto: alto, alVolver: volver) { colores in
+        PanelJuego(titulo: "Trucos", alto: alto, estrecha: estrecho, alVolver: volver) { colores in
             if !activos {
                 PanelVacio(postura: .doubt, texto: "Vidas infinitas, más dinero… Activa los trucos para añadirlos a este juego.", colores: colores) {
                     BotonAmbar(texto: "Activar") {
@@ -190,6 +198,7 @@ struct PanelTrucos: View {
                 botones(colores)
             }
         }
+        .padding(.bottom, teclado.alto)
         .onAppear { trucos = Trucos.leer(juego) }
         .task {
             let juego = juego
@@ -203,7 +212,7 @@ struct PanelTrucos: View {
 
     private func volver() {
         if escribiendo {
-            escribiendo = false
+            cancelar()
         } else if viendoBase {
             viendoBase = false
         } else {
@@ -353,51 +362,85 @@ struct PanelTrucos: View {
             let suyo = escrito.isEmpty ? String(format: T("Truco %d"), trucos.count + 1) : escrito
             trucos.append(Truco(nombre: suyo, codigo: limpio))
         }
+        Teclado.cerrar()
         escribiendo = false
     }
 
     private func formulario(_ colores: ColoresUI) -> some View {
-        VStack(spacing: 12) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    rotulo("Nombre", colores)
-                    TextField(T("Vidas infinitas"), text: $nombre)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 16, weight: .semibold, design: .rounded))
-                        .padding(12)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(colores.tarjeta))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(colores.borde, lineWidth: 2))
-                    rotulo("Código", colores).padding(.top, 4)
-                    TextEditor(text: $codigo)
-                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                        .scrollContentBackground(.hidden)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .frame(height: 110)
-                        .padding(8)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(colores.tarjeta))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(codigoMal ? Color(hex: 0xE0504C) : colores.borde, lineWidth: 2))
-                        .onChange(of: codigo) { _, _ in codigoMal = false }
-                    if codigoMal {
-                        Text(T("Este código no vale para esta consola. Mira que no le falte nada."))
-                            .font(.system(size: 13, weight: .bold, design: .rounded))
-                            .foregroundStyle(Color(hex: 0xE0504C))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    nota(CodigoTruco.ayuda(juego.consola), colores)
-                }
-                .padding(2)
+        // Con el teclado y el móvil tumbado, los botones van al lado. Es la misma vista: si fuera otra, el teclado se cerraría
+        let caja: AnyLayout = estrecho ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 12))
+        return caja {
+            ScrollViewReader { lista in
+                ScrollView { campos(colores) }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: campo) { _, nuevo in ensenar(nuevo, lista) }
+                    .onChange(of: teclado.alto) { _, _ in ensenar(campo, lista) }
+                    .onChange(of: codigoMal) { _, mal in if mal { withAnimation { lista.scrollTo("fallo", anchor: .bottom) } } }
             }
             HStack(spacing: 10) {
-                BotonArcilla(cara: colores.tarjeta, canto: colores.borde, accion: { escribiendo = false }) {
-                    Text(T("Cancelar"))
-                        .font(.system(size: 16, weight: .heavy, design: .rounded))
-                        .foregroundStyle(colores.texto)
-                        .padding(.vertical, 13)
+                if estrecho {
+                    BotonCuadrado(icono: "keyboard.chevron.compact.down", nombre: "Cerrar el teclado", colores: colores) { Teclado.cerrar() }
+                } else {
+                    BotonArcilla(cara: colores.tarjeta, canto: colores.borde, accion: cancelar) {
+                        Text(T("Cancelar"))
+                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .foregroundStyle(colores.texto)
+                            .padding(.vertical, 13)
+                    }
                 }
                 BotonAmbar(texto: "Guardar", accion: guardar)
             }
+            .frame(maxWidth: estrecho ? 190 : .infinity)
         }
+    }
+
+    /// Lleva a la vista lo que se está escribiendo.
+    private func ensenar(_ campo: Campo?, _ lista: ScrollViewProxy) {
+        guard let campo else { return }
+        withAnimation { lista.scrollTo(campo, anchor: .center) }
+    }
+
+    private func cancelar() {
+        Teclado.cerrar()
+        escribiendo = false
+    }
+
+    private func campos(_ colores: ColoresUI) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            rotulo("Nombre", colores)
+            TextField(T("Vidas infinitas"), text: $nombre)
+                .textFieldStyle(.plain)
+                .focused($campo, equals: .nombre)
+                .submitLabel(.next)
+                .onSubmit { campo = .codigo }
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 14).fill(colores.tarjeta))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(colores.borde, lineWidth: 2))
+                .id(Campo.nombre)
+            rotulo("Código", colores).padding(.top, 4)
+            TextEditor(text: $codigo)
+                .focused($campo, equals: .codigo)
+                .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                .frame(height: 110)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 14).fill(colores.tarjeta))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(codigoMal ? Color(hex: 0xE0504C) : colores.borde, lineWidth: 2))
+                .onChange(of: codigo) { _, _ in codigoMal = false }
+                .id(Campo.codigo)
+            if codigoMal {
+                Text(T("Este código no vale para esta consola. Mira que no le falte nada."))
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color(hex: 0xE0504C))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .id("fallo")
+            }
+            nota(CodigoTruco.ayuda(juego.consola), colores)
+        }
+        .padding(2)
     }
 
     private func rotulo(_ texto: String, _ colores: ColoresUI) -> some View {

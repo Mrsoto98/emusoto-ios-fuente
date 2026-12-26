@@ -53,6 +53,121 @@ private struct PantallaMuestra<Contenido: View>: View {
     }
 }
 
+// MARK: La consola básica
+
+/// Sus colores mezclados y sus tipos de botones, que se ven puestos al momento.
+struct MuestraArmar: View {
+    @Binding var carcasa: ColorCarcasa
+    let colores: ColoresUI
+    let tumbado: Bool
+    @AppStorage(TipoBotones.clave) private var tipoBotones = TipoBotones.rubber.rawValue
+
+    /// La de la DS, que es también la de la app
+    private var pintura: PinturaCarcasa {
+        var p = PinturaCarcasa.de(.ds)
+        p.color = carcasa
+        p.foto = 0
+        p.botones = TipoBotones(rawValue: tipoBotones) ?? .rubber
+        return p
+    }
+
+    var body: some View {
+        TextosPaseo(titulo: "Hazme única", texto: "Toca un color mezclado y un tipo de botones.", colores: colores)
+        consola
+            .frame(maxWidth: tumbado ? 160 : 250)
+            .accessibilityHidden(true)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(ColorCarcasa.mezclas) { c in color(c) }
+            }
+        }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(TipoBotones.allCases) { b in botones(b) }
+            }
+        }
+        DondeEsta(texto: "Hay más en la pestaña Aspecto. Ahí también guardas tus consolas.", colores: colores)
+    }
+
+    /// La de GBA con el juego de muestra.
+    @ViewBuilder
+    private var consola: some View {
+        if let d = Carcasas.dibujo(tema: Carcasas.basica, tumbado: true, modo: .iguales, consola: .gba),
+           let pintada = ConsolaBasica.miniatura(d, pintura, ancho: 250) {
+            let entera: CGRect = d.cuerpo ?? CGRect(x: 0, y: 0, width: d.ancho, height: d.alto)
+            // Más ancha que el dibujo, que arriba y abajo solo tiene plástico, como en los móviles
+            let alto: CGFloat = min(entera.height, entera.width / 2)
+            let cuerpo = CGRect(x: entera.minX, y: entera.midY - alto / 2, width: entera.width, height: alto)
+            Color.clear
+                .aspectRatio(cuerpo.width / cuerpo.height, contentMode: .fit)
+                .overlay {
+                    GeometryReader { g in
+                        let e: CGFloat = g.size.width / cuerpo.width
+                        ZStack(alignment: .topLeading) {
+                            if let hueco = d.huecos.first, let juego = JuegoMuestra.imagen(carcasa) {
+                                Image(uiImage: juego).resizable().scaledToFill()
+                                    .frame(width: hueco.width * e, height: hueco.height * e)
+                                    .clipped()
+                                    .offset(x: (hueco.minX - cuerpo.minX) * e, y: (hueco.minY - cuerpo.minY) * e)
+                            }
+                            Image(uiImage: pintada).resizable()
+                                .frame(width: d.ancho * e, height: d.alto * e)
+                                .offset(x: -cuerpo.minX * e, y: -cuerpo.minY * e)
+                        }
+                        .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private func color(_ c: ColorCarcasa) -> some View {
+        Button {
+            Vibracion.toque()
+            carcasa = c
+        } label: {
+            Group {
+                if let nombre = c.lamina, let imagen = Laminas.muestra(nombre) {
+                    Image(uiImage: imagen).resizable().scaledToFill()
+                } else {
+                    Color(hex: c.base)
+                }
+            }
+            .frame(width: 40, height: 40)
+            .clipShape(Circle())
+            .padding(5)
+            .overlay(Circle().stroke(colores.texto, lineWidth: c == carcasa ? 3 : 0).padding(1.5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(c.nombre)
+        .accessibilityAddTraits(c == carcasa ? .isSelected : [])
+    }
+
+    private func botones(_ b: TipoBotones) -> some View {
+        let elegido: Bool = tipoBotones == b.rawValue
+        let suya = PinturaCarcasa(color: carcasa, paleta: pintura.paleta, botones: b)
+        return Button {
+            Vibracion.toque()
+            tipoBotones = b.rawValue
+        } label: {
+            VStack(spacing: 2) {
+                if let muestra = ConsolaBasica.muestraBotones(suya) {
+                    Image(uiImage: muestra).resizable().scaledToFit().frame(width: 64, height: 42)
+                }
+                Text(b.nombre)
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(colores.texto)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(colores.texto, lineWidth: elegido ? 3 : 0).padding(1.5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(elegido ? .isSelected : [])
+    }
+}
+
 // MARK: Carcasas
 
 /// Pasan todas solas, sin nada que hacer.
@@ -67,7 +182,7 @@ struct MuestraCarcasas: View {
 
     var body: some View {
         TextosPaseo(titulo: "Vísteme como quieras",
-                    texto: "Tengo 40 carcasas. Elígelas en la pestaña Aspecto, o mantén pulsado un juego para ponerle la suya.",
+                    texto: "Tengo 8 carcasas. Elígelas en la pestaña Aspecto, o mantén pulsado un juego para ponerle la suya.",
                     colores: colores)
         TimelineView(.animation) { linea in
             GeometryReader { g in
@@ -248,7 +363,7 @@ struct MuestraTraducir: View {
     private var frase: String { traducido ? Self.enTuIdioma : Self.enIngles }
 
     var body: some View {
-        TextosPaseo(titulo: "Juega en tu idioma", texto: "¿El juego está en inglés? Toca el botón.", colores: colores)
+        TextosPaseo(titulo: "Juega en tu idioma", texto: "¿El juego está en inglés o en japonés? Toca el botón.", colores: colores)
         PantallaMuestra(tumbado: tumbado) {
             ZStack(alignment: .bottom) {
                 if let juego = JuegoMuestra.imagen(carcasa) { Image(uiImage: juego).resizable() }
@@ -281,7 +396,7 @@ struct MuestraTraducir: View {
                 .padding(.vertical, 10)
         }
         .fixedSize()
-        DondeEsta(texto: "Lo tienes en el menú mientras juegas. La primera vez necesita internet.", colores: colores)
+        DondeEsta(texto: "Lo tienes en el menú, en todas las consolas. La primera vez necesita internet.", colores: colores)
     }
 }
 
@@ -294,7 +409,9 @@ struct MuestraMas: View {
     @State private var elegida: Int?
 
     private struct Ficha {
-        let icono: IconoArte
+        var icono: IconoArte?
+        /// Su propio dibujo, para lo que no tiene icono en los menús
+        var dibujo: String?
         let nombre: String
         let color: UInt32
         let texto: String
@@ -306,7 +423,10 @@ struct MuestraMas: View {
         Ficha(icono: .mando, nombre: "Jugar juntos", color: 0x8FC25A, texto: "Juega a DS y 3DS con alguien que tengas cerca, por el mismo wifi."),
         Ficha(icono: .trucos, nombre: "Trucos", color: 0xE58BB5, texto: "Vidas infinitas y más, en todas las consolas. Están en el menú del juego."),
         Ficha(icono: .trofeo, nombre: "Logros", color: 0xF6AB2F, texto: "Consigue los logros de tus juegos de DS con una cuenta gratis de RetroAchievements."),
-        Ficha(icono: .pantallas, nombre: "Botones", color: 0xE58B6B, texto: "Mueve los botones y las pantallas con el dedo, y ponlos del tamaño que quieras."),
+        Ficha(icono: .pantallas, nombre: "Botones", color: 0xE58B6B, texto: "Mueve los botones y las pantallas con el dedo, cambia su tamaño y oculta los que no uses."),
+        Ficha(dibujo: "art_tour_blow", nombre: "¡Sopla!", color: 0x4FC1CF, texto: "Al abrir un juego, quítale el polvo soplando al micrófono. Si no te apetece, se apaga en Ajustes."),
+        Ficha(dibujo: "art_tour_camera", nombre: "Cámara", color: 0x7C8CE0, texto: "En 3DS, lee códigos QR y usa las fotos de tu galería. Está en el menú del juego."),
+        Ficha(icono: .carpeta, nombre: "Partidas guardadas", color: 0xECA63A, texto: "En 3DS, guarda una copia de tu partida o trae la que ya tenías. Mantén pulsado el juego."),
     ]
 
     var body: some View {
@@ -316,7 +436,7 @@ struct MuestraMas: View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 4) {
             ForEach(Self.fichas.indices, id: \.self) { i in
                 let f = Self.fichas[i]
-                FichaIcono(icono: f.icono, texto: f.nombre, color: f.color, estilo: estilo, carcasa: carcasa, colores: colores) { elegida = i }
+                FichaIcono(icono: f.icono, dibujo: f.dibujo, texto: f.nombre, color: f.color, estilo: estilo, carcasa: carcasa, colores: colores) { elegida = i }
                     .overlay(RoundedRectangle(cornerRadius: 16).stroke(colores.texto, lineWidth: elegida == i ? 3 : 0))
                     .accessibilityAddTraits(elegida == i ? .isSelected : [])
             }

@@ -122,6 +122,7 @@ enum FrasesHechas {
     }
 
     static func alEspanol(_ texto: String) -> String? {
+        if Japones.esta(en: texto) { return PalabrasJapones.frase(texto) }
         let limpio = texto.replacingOccurrences(of: "’", with: "'").trimmingCharacters(in: .whitespacesAndNewlines)
         for (ingles, traduccion) in espanol {
             // Solo una de las alternativas lleva sus nombres
@@ -146,9 +147,22 @@ enum PalabrasMenu {
         "select": "ELEGIR", "start": "EMPEZAR", "back": "ATRÁS", "next": "SIGUIENTE", "mail": "CARTA", "map": "MAPA",
         "phone": "TELÉFONO", "day": "DÍA", "night": "NOCHE", "morning": "MAÑANA", "sunday": "DOMINGO", "monday": "LUNES",
         "tuesday": "MARTES", "wednesday": "MIÉRCOLES", "thursday": "JUEVES", "friday": "VIERNES", "saturday": "SÁBADO",
+        // De cualquier juego
+        "load": "CARGAR", "load game": "CARGAR PARTIDA", "save game": "GUARDAR PARTIDA", "settings": "AJUSTES", "equipment": "EQUIPO",
+        "equip": "EQUIPAR", "magic": "MAGIA", "skill": "HABILIDAD", "skills": "HABILIDADES", "status": "ESTADO", "party": "GRUPO",
+        "shop": "TIENDA", "weapon": "ARMA", "weapons": "ARMAS", "armor": "ARMADURA", "inventory": "INVENTARIO", "quest": "MISIÓN",
+        "quests": "MISIONES", "pause": "PAUSA", "resume": "SEGUIR", "retry": "REINTENTAR", "restart": "REINICIAR", "return": "VOLVER",
+        "game over": "FIN DE LA PARTIDA", "story": "HISTORIA", "story mode": "MODO HISTORIA", "multiplayer": "MULTIJUGADOR",
+        "controls": "CONTROLES", "language": "IDIOMA", "music": "MÚSICA", "volume": "VOLUMEN", "easy": "FÁCIL", "hard": "DIFÍCIL",
+        "difficulty": "DIFICULTAD", "help": "AYUDA", "credits": "CRÉDITOS", "gallery": "GALERÍA", "records": "RÉCORDS", "score": "PUNTOS",
+        "high score": "RÉCORD", "stage": "FASE", "world": "MUNDO", "lives": "VIDAS", "coins": "MONEDAS", "victory": "VICTORIA",
+        "defeat": "DERROTA", "confirm": "CONFIRMAR", "delete": "BORRAR", "erase": "BORRAR", "copy": "COPIAR", "team": "EQUIPO",
+        "match": "PARTIDO", "friends": "AMIGOS", "training": "ENTRENAMIENTO", "goal": "GOL", "touch to start": "TOCA PARA EMPEZAR",
+        "press start": "PULSA START",
     ]
 
     static func alEspanol(_ texto: String) -> String? {
+        if Japones.esta(en: texto) { return PalabrasJapones.menu(texto) }
         let t = texto.lowercased()
         guard let a = t.firstIndex(where: \.isLetter), let b = t.lastIndex(where: \.isLetter) else { return nil }
         return espanol[String(t[a...b])]

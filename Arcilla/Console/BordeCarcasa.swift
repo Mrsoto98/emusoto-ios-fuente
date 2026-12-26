@@ -5,6 +5,21 @@ import UIKit
 ///
 /// Es igual que CaseRim en Android: los números tienen que ser los mismos en los dos.
 enum BordeCarcasa {
+    /// Sin puntos: @AppStorage no se entera de los cambios en las claves que los llevan
+    static func clave(_ tema: String) -> String { "marcoCarcasa_\(tema)" }
+
+    /// Cambia cada vez que se pone o se quita, para que lo que se está viendo se dibuje de nuevo
+    static let claveCambios = "marcoCarcasaCambios"
+
+    /// La consola básica solo lo lleva si se pide
+    static func puesto(_ tema: String) -> Bool { UserDefaults.standard.object(forKey: clave(tema)) as? Bool ?? (tema != Carcasas.basica) }
+
+    static func poner(_ si: Bool, _ tema: String) {
+        let ajustes = UserDefaults.standard
+        ajustes.set(si, forKey: clave(tema))
+        ajustes.set(ajustes.integer(forKey: claveCambios) + 1, forKey: claveCambios)
+    }
+
     /// Lo que ocupa con su sombra, en píxeles del dibujo
     static let ancho = 54
 
@@ -22,6 +37,10 @@ enum BordeCarcasa {
     /// La sombra sobre el dibujo
     private static let sombra: [Float] = [0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70, 0.62, 0.47, 0.29, 0.10, 0]
 
+    /// A cuánto de las esquinas redondas, hacia fuera, se llega al color de la carcasa, en píxeles del dibujo, y su luz
+    private static let lejos = 10
+    private static let luzFuera: Float = 0.5
+
     /// Valores por cada píxel del dibujo en las tablas
     private static let pasos = 8
     /// Radio de las esquinas, en píxeles del dibujo, para cuando no se sabe el de la pantalla
@@ -36,7 +55,7 @@ enum BordeCarcasa {
     }()
 
     /// Radio de las esquinas de la pantalla, para que el borde vaya por ellas. iOS no lo dice: se sabe por el tamaño de cada iPhone.
-    private static func esquina(_ vista: CGSize) -> CGFloat {
+    static func esquina(_ vista: CGSize) -> CGFloat {
         switch (min(vista.width, vista.height), max(vista.width, vista.height)) {
         case (402, 874), (440, 956), (420, 912): return 62
         case (393, 852), (430, 932): return 55
@@ -85,9 +104,6 @@ enum BordeCarcasa {
                     let sitio = max(0, d) / u
                     if sitio >= Float(ancho) { continue }
                     let i = (y * w + x) * 4
-                    destino[i + 3] = 255
-                    if d <= -0.5 { continue }
-
                     let paso = min(Int(sitio * Float(pasos)), ancho * pasos - 1)
                     // El brillo es más fuerte en los lados que en medio de las esquinas
                     var giro: Float = 1
@@ -95,27 +111,30 @@ enum BordeCarcasa {
                         let angulo: Float = atan2f(radio - dy, radio - dx) * 4 / Float.pi
                         giro = 0.62 + 0.38 * abs(angulo - 1)
                     }
-                    let dentro: Float = min(d + 0.5, 1)
                     let c: SIMD4<Float> = colores.en(cx, cy)
                     let gris: Float = (c.x + c.y + c.z) / 3
                     let mayor: Float = max(c.x, c.y, c.z)
                     // El mismo color, más vivo y tan claro como puede ser
                     let tope: Float = min(gris + (mayor - gris) * 1.65, 255) + 16
                     let nivel: Float = 0.72 + 0.28 * mayor / 255
-                    let s: Float = oscuro[paso], t: Float = tapa[paso], b: Float = blanco[paso] * giro
+                    // Fuera de las esquinas redondas el móvil lo tapa, pero en una captura se ve: el color de la carcasa, sin el juego
+                    let fuera: Float = min(max(-d / (Float(lejos) * u), 0), 1)
+                    let t: Float = tapa[paso] + (1 - tapa[paso]) * fuera
+                    let clara: Float = claro[paso] + (luzFuera - claro[paso]) * fuera
+                    let s: Float = oscuro[paso], b: Float = blanco[paso] * giro
                     for canal in 0..<3 {
                         let suyo: Float = c[canal]
                         let vivo: Float = gris + (suyo - gris) * 1.65
                         let tinte: Float = (min(max(vivo, 0), 255) + 16) / tope
-                        let tenido: Float = 255 * tinte * claro[paso] * nivel
+                        let tenido: Float = 255 * tinte * clara * nivel
                         let brillante: Float = 255 * (tinte * 0.35 + 0.65)
                         var valor: Float = suyo * 0.20 * s
                         valor += (tenido - valor) * t
                         valor += (brillante - valor) * b
-                        let puesto: Float = min(max(valor * dentro, 0), 255)
+                        let puesto: Float = min(max(valor, 0), 255)
                         destino[i + canal] = UInt8(puesto.rounded())
                     }
-                    let deja: Float = (1 - s) * (1 - t) * (1 - b) * dentro
+                    let deja: Float = d < 0 ? 0 : (1 - s) * (1 - t) * (1 - b)
                     let alfa: Float = (1 - deja) * 255
                     destino[i + 3] = UInt8(alfa.rounded())
                     // Un color no puede pasar de lo que tapa

@@ -1,17 +1,30 @@
 import Foundation
 
-/// Saca los textos del archivo de un juego de Game Boy o Game Boy Advance (GameScript.kt en Android).
+/// Saca los textos del archivo de un juego de Game Boy o Game Boy Advance, en inglés o en japonés (GameScript.kt en Android).
 ///
 /// Cada juego numera sus letras a su manera, pero casi siempre seguidas, así que los números se encuentran buscando
 /// palabras inglesas muy corrientes. Si el juego guarda los textos comprimidos no se pueden leer.
 struct TextosJuego {
-    enum Alfabeto { case pokemonGB, pokemonGBA, ascii, otro }
+    /// `pokemonNuevo` y `archivos` son los de los juegos de DS y posteriores, que lee ArchivosJuego. Los dos últimos son solo del japonés
+    enum Alfabeto: String {
+        case pokemonGB, pokemonGBA, ascii, otro, pokemonNuevo, archivos, pokemonJapon, shiftJis
+
+        var esPokemon: Bool { self == .pokemonGB || self == .pokemonGBA || self == .pokemonNuevo || self == .pokemonJapon }
+    }
 
     /// Cada uno en una sola línea, como se traducen
     let textos: [String]
     /// Los mismos, con los saltos de línea del juego
     let escritos: [String]
     let alfabeto: Alfabeto
+
+    /// En los que se puede jugar. Algunos juegos de 3DS tienen todos
+    var idiomas: Set<IdiomaJuego> {
+        let parte = Float(textos.filter(Japones.esta).count) / Float(max(textos.count, 1))
+        return Set([parte < 0.9 ? .ingles : nil, parte > 0.1 ? .japones : nil].compactMap { $0 })
+    }
+
+    var letras: Int { textos.reduce(0) { $0 + $1.utf16.count } }
 
     /// Sitios de un texto que el juego rellena mientras se juega
     static let jugador: Character = "\u{E000}"
@@ -26,6 +39,14 @@ struct TextosJuego {
 
     /// nil si no se encuentran los textos
     static func leer(_ rom: [UInt8]) -> TextosJuego? {
+        let ingles = leerIngles(rom)
+        guard let japones = JuegosJapon.leer(rom) else { return ingles }
+        // Los juegos de América guardan algunos textos del original, y los de Japón tienen algunos en inglés. Sus letras dicen más
+        if let ingles, ingles.letras > japones.letras * 2 { return ingles }
+        return japones
+    }
+
+    private static func leerIngles(_ rom: [UInt8]) -> TextosJuego? {
         guard rom.count > 16, let minusculas = buscarMinusculas(rom) else { return nil }
         let mayusculas = buscarMayusculas(rom, minusculas)
         let alfabeto: Alfabeto
@@ -53,6 +74,36 @@ struct TextosJuego {
         return textos.count < 20 ? nil : TextosJuego(textos: textos, escritos: escritos, alfabeto: alfabeto)
     }
 
+    // MARK: Guardados
+
+    /// Tiene que cambiar cuando se busquen de otra manera
+    private static let version = 2
+    /// El salto de línea dentro de un texto, porque cada texto va en una línea
+    private static let salto = "\u{1}"
+
+    /// Los de los juegos grandes. Encontrarlos tarda un rato, así que se guardan de un día para otro (GameScripts.kt en Android)
+    static func leer(_ juego: URL, guardarEn carpeta: URL, nombre: String) -> TextosJuego? {
+        let archivo = carpeta.appendingPathComponent("\(nombre)-textos\(version).txt")
+        if let guardado = try? String(contentsOf: archivo, encoding: .utf8) { return deshacer(guardado) }
+        let leidos = ArchivosJuego.leer(juego)
+        try? FileManager.default.createDirectory(at: carpeta, withIntermediateDirectories: true)
+        try? hacer(leidos).write(to: archivo, atomically: true, encoding: .utf8)
+        return leidos
+    }
+
+    /// Vacío si no había ninguno
+    static func hacer(_ textos: TextosJuego?) -> String {
+        guard let textos else { return "" }
+        return ([textos.alfabeto.rawValue] + textos.escritos.map { $0.replacingOccurrences(of: "\n", with: salto) }).joined(separator: "\n")
+    }
+
+    static func deshacer(_ guardado: String) -> TextosJuego? {
+        let lineas = guardado.components(separatedBy: "\n")
+        guard let alfabeto = Alfabeto(rawValue: lineas[0]) else { return nil }
+        let escritos = lineas.dropFirst().map { $0.replacingOccurrences(of: salto, with: "\n") }
+        return TextosJuego(textos: escritos.map(unirPalabras), escritos: escritos, alfabeto: alfabeto)
+    }
+
     private static let espacios = Patron("\\s+")
     private static let palabraCortada = Patron("(?<=\\p{Ll})- (?=\\p{Ll})")
 
@@ -63,7 +114,7 @@ struct TextosJuego {
 
     static func sinAcabar(_ texto: String) -> Bool {
         guard let ultimo = texto.last(where: { !$0.isWhitespace }) else { return false }
-        return !".!?…".contains(ultimo)
+        return !".!?…。！？」".contains(ultimo)
     }
 
     private static func buscarMinusculas(_ rom: [UInt8]) -> Int? {
@@ -125,26 +176,35 @@ struct TextosJuego {
             if esLetra(c) { letras += 1; buenas += 1 } else if c == " " || (0xE000...0xE002).contains(c.value) { buenas += 1 }
         }
         guard (4...maximoLargo).contains(largo), letras >= 4, Float(buenas) >= Float(largo) * 0.72 else { return false }
-        let palabras = texto.lowercased().unicodeScalars.split { $0 == " " || $0 == "-" || $0 == "…" }.compactMap { trozo -> [Unicode.Scalar]? in
-            let t = Array(trozo)
-            guard let a = t.firstIndex(where: esLetra), let b = t.lastIndex(where: esLetra) else { return nil }
-            return Array(t[a...b])
-        }
+        let palabras = palabras(texto)
         guard !palabras.isEmpty else { return false }
-        var bien = 0, comunes = 0
-        for p in palabras {
-            var texto = String.UnicodeScalarView()
-            texto.append(contentsOf: p)
-            if corrientes.contains(String(texto)) {
-                comunes += 1
-                bien += 1
-            } else if (2...14).contains(p.count), p.contains(where: esVocal), p.contains(where: { !esVocal($0) }) {
-                bien += 1
-            }
-        }
+        let bien = palabras.filter(esPalabra).count, comunes = palabras.filter(esCorriente).count
         guard Float(bien) >= Float(palabras.count) * 0.75 else { return false }
         return comunes >= 2 || (comunes == 1 && palabras.count <= 12)
             || (palabras.count <= 4 && letras >= 5 && texto.last.map { ".!?…".contains($0) } == true)
+    }
+
+    static func palabras(_ texto: String) -> [String] {
+        texto.lowercased().unicodeScalars.split { $0 == " " || $0 == "-" || $0 == "…" }.compactMap { trozo in
+            guard let a = trozo.firstIndex(where: esLetra), let b = trozo.lastIndex(where: esLetra) else { return nil }
+            return String(String.UnicodeScalarView(trozo[a...b]))
+        }
+    }
+
+    static func esCorriente(_ palabra: String) -> Bool { corrientes.contains(palabra) }
+
+    private static func esPalabra(_ palabra: String) -> Bool {
+        if esCorriente(palabra) { return true }
+        let letras = palabra.unicodeScalars
+        return (2...14).contains(letras.count) && letras.contains(where: esVocal) && letras.contains { !esVocal($0) }
+    }
+
+    /// El nombre de algo, como «Master Sword» o «Load Game». Una palabra sola dice muy poco para traducirla
+    static func esLetrero(_ texto: String) -> Bool {
+        let palabras = palabras(texto)
+        let letras = texto.unicodeScalars.filter { esLetra($0) || $0 == " " }.count
+        return (2...5).contains(palabras.count) && palabras.allSatisfy { $0.count > 1 && esPalabra($0) } && palabras.contains { $0.count > 3 }
+            && Float(letras) >= Float(texto.unicodeScalars.count) * 0.85
     }
 
     private static func esVocal(_ c: Unicode.Scalar) -> Bool {
@@ -179,6 +239,12 @@ struct Patron {
             desde = m.range.location + m.range.length
         }
         return resultado + t.substring(from: desde)
+    }
+
+    /// Todas las veces que aparece
+    func todos(_ texto: String) -> [String] {
+        let t = texto as NSString
+        return regla.matches(in: texto, range: NSRange(location: 0, length: t.length)).map { t.substring(with: $0.range) }
     }
 
     /// Los grupos de la primera vez que aparece. El que no se usa va vacío
@@ -298,7 +364,7 @@ struct LetrasPokemonGBA: LectorTextosJuego {
         return c
     }()
     /// Cuántos bytes siguen a cada orden de color, tamaño, pausa…
-    private static let ordenes = [0, 1, 1, 1, 3, 1, 1, 0, 1, 0, 0, 2, 1, 1, 1, 0, 2, 1, 1, 1, 1, 0, 0, 0, 0]
+    static let ordenes = [0, 1, 1, 1, 3, 1, 1, 0, 1, 0, 0, 2, 1, 1, 1, 0, 2, 1, 1, 1, 1, 0, 0, 0, 0]
 
     func leer(_ rom: [UInt8], _ alTexto: (String) -> Void) {
         let letras = Self.letras

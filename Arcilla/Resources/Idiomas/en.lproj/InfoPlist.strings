@@ -1,2 +1,3 @@
-"NSMicrophoneUsageDescription" = "For DS games that ask you to blow or talk. Only the game uses the sound: it isn't recorded or sent.";
+"NSMicrophoneUsageDescription" = "To blow on the cartridge of GBA games and for DS games that ask you to blow or talk. The sound isn't recorded or sent.";
 "NSLocalNetworkUsageDescription" = "To play together with other phones on your Wi-Fi, in DS and 3DS games.";
+"NSCameraUsageDescription" = "So that the cameras of the 3DS see the same as the ones of your iPhone. Only the game uses the pictures: they aren't sent.";

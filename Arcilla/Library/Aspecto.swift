@@ -6,7 +6,7 @@ struct PaginaAspecto: View {
     @Binding var carcasa: ColorCarcasa
     let colores: ColoresUI
 
-    @AppStorage("marcoJuegos") private var marco = Marcos.cartucho
+    @AppStorage("marcoJuegos") private var marco = Marcos.inicial
     @AppStorage("tema3ds") private var tema = Consola.temaInicial
     @AppStorage("temands") private var temaDS = Consola.temaInicial
     @AppStorage("temapsp") private var temaPSP = Consola.temaInicial
@@ -43,8 +43,8 @@ struct PaginaAspecto: View {
                     .foregroundStyle(colores.tenue)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 10)], spacing: 10) {
                     ForEach(Array(Marcos.estilos.enumerated()), id: \.element.id) { i, m in
-                        Opcion(nombre: m.nombre, elegida: marco == m.id, colores: colores) {
-                            MarcoDeMuestra(marco: m.id, consola: [.gba, .ds, .tres, .psp][i % 4]).padding(6)
+                        Opcion(nombre: m.nombre, elegida: Marcos.valido(marco) == m.id, colores: colores) {
+                            MarcoDeMuestra(marco: m.id, consola: [.ds, .gb, .gba, .psp, .tres][i % 5]).padding(6)
                         } accion: { marco = m.id }
                     }
                 }
@@ -75,6 +75,9 @@ struct PaginaAspecto: View {
                             }
                     }
                 }
+
+                titulo("Colores mezclados")
+                ColoresMezclados(elegido: carcasa, texto: colores.texto) { carcasa = $0 }
             }
             .foregroundStyle(colores.texto)
             .padding(18)
@@ -122,14 +125,16 @@ struct MarcoDeMuestra: View {
     let consola: Consola
 
     var body: some View {
-        if marco == Marcos.cartucho {
-            Cartucho(imagen: nil, consola: consola, color: ColorCartucho.todos[3])
-        } else if let dibujo = Arte.imagen(Marcos.archivo(marco, consola: consola), carpeta: "Marcos") {
+        if let dibujo = Arte.imagen(Marcos.archivo(marco, consola: consola), carpeta: "Marcos") {
             Image(uiImage: dibujo).resizable().scaledToFit()
                 .overlay {
-                    Text(consola.etiqueta)
-                        .font(.system(size: 14, weight: .heavy, design: .rounded))
-                        .foregroundStyle(Color(hex: consola.colorEtiqueta))
+                    GeometryReader { g in
+                        let z = Marcos.zona(marco, consola: consola)
+                        Text(consola.etiqueta)
+                            .font(.system(size: 14, weight: .heavy, design: .rounded))
+                            .foregroundStyle(Color(hex: consola.colorEtiqueta))
+                            .position(x: g.size.width * (z[0] + z[2]) / 2, y: g.size.height * (z[1] + z[3]) / 2)
+                    }
                 }
         }
     }
@@ -160,6 +165,48 @@ struct Opcion<Dibujo: View>: View {
         .onTapGesture {
             Vibracion.toque()
             accion()
+        }
+    }
+}
+
+/// Los colores que mezclan dos o tres, más grandes que los lisos para que se vean sus formas, y con su nombre.
+struct ColoresMezclados: View {
+    let elegido: ColorCarcasa
+    let texto: Color
+    let accion: (ColorCarcasa) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 10) {
+            ForEach(ColorCarcasa.mezclas) { c in
+                VStack(spacing: 4) {
+                    muestra(c)
+                        .frame(width: 52, height: 52)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(texto, lineWidth: c == elegido ? 3 : 0).padding(-4))
+                        .padding(4)
+                    Text(c.nombre)
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(texto.opacity(c == elegido ? 1 : 0.75))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    Vibracion.toque()
+                    accion(c)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(c == elegido ? [.isButton, .isSelected] : .isButton)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func muestra(_ c: ColorCarcasa) -> some View {
+        if let nombre = c.lamina, let imagen = Laminas.muestra(nombre) {
+            Image(uiImage: imagen).resizable().scaledToFill()
+        } else {
+            Color(hex: c.base)
         }
     }
 }

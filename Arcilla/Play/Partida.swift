@@ -17,6 +17,10 @@ struct Escena: Equatable {
     var utiles = CGRect.zero
     /// Dónde está cada botón pequeño
     var pequenos: [BotonPequeno: CGRect] = [:]
+    /// Con carcasa: dónde está «emesoto.es»
+    var nombre: CGRect?
+    /// Si queda algún sitio donde no choque con nada
+    var cabeElNombre = true
 
     init() {}
 
@@ -24,7 +28,7 @@ struct Escena: Equatable {
     init(tamano: CGSize, seguro: EdgeInsets, modo: ModoPantallas, dibujo: DibujoCarcasa?, cambiadas: Bool,
          consola: Consola, ajustes: [String: AjusteMando], soloJuego: Bool = false) {
         self.init(tamano: tamano, seguro: seguro, modo: modo, dibujo: dibujo, cambiadas: cambiadas, forma: consola.forma, soloJuego: soloJuego)
-        ajustar(ajustes, consola: consola, modo: modo, vista: tamano)
+        ajustar(ajustes, consola: consola, modo: modo, cambiadas: cambiadas, vista: tamano, dibujo: dibujo, seguro: seguro)
     }
 
     init(tamano: CGSize, seguro: EdgeInsets, modo: ModoPantallas, dibujo: DibujoCarcasa?, cambiadas: Bool,
@@ -33,7 +37,9 @@ struct Escena: Equatable {
         let h = tamano.height
         tumbado = w > h
         if let dibujo {
-            let plan = PlanCarcasa(dibujo: dibujo, vista: tamano, cambiadas: cambiadas, seguro: seguro, modo: modo, forma: forma)
+            var plan = PlanCarcasa(dibujo: dibujo, vista: tamano, cambiadas: cambiadas, seguro: seguro, modo: modo, forma: forma)
+            plan.subirBotones(vista: tamano, seguro: seguro)
+            plan.apartarDeCamara(vista: tamano, seguro: seguro, consola: dibujo.consola)
             carcasa = plan
             colocacion = plan.colocacion
             utiles = plan.libre
@@ -85,9 +91,24 @@ final class PantallaMetal: UIView {
     var capaMetal: CAMetalLayer { layer as! CAMetalLayer }
     var alEstarLista: ((CAMetalLayer) -> Void)?
     private var avisada = false
+    /// La de la partida que se está jugando
+    private(set) static weak var actual: PantallaMetal?
+
+    /// Solo el juego, sin lo que haya encima. `zona`: en puntos de esta vista
+    func foto(de zona: CGRect) -> UIImage? {
+        guard window != nil, zona.width >= 1, zona.height >= 1 else { return nil }
+        let formato = UIGraphicsImageRendererFormat()
+        // Con menos, las letras no se leen bien; con más, se tarda demasiado
+        formato.scale = min(max(800 / zona.width, 1), 2)
+        formato.opaque = true
+        return UIGraphicsImageRenderer(size: zona.size, format: formato).image { _ in
+            drawHierarchy(in: CGRect(x: -zona.minX, y: -zona.minY, width: bounds.width, height: bounds.height), afterScreenUpdates: false)
+        }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        Self.actual = self
         backgroundColor = .black
         isOpaque = true
         isUserInteractionEnabled = false
@@ -136,6 +157,8 @@ struct Partida: View {
     var editando = false
     /// Vuelve directamente a donde se dejó, sin preguntar
     let continuar: Bool
+    /// Solo la consola, para sacarle una foto: ni juego ni nada que se mueva
+    private var quieta = false
     let alSalir: () -> Void
 
     @AppStorage private var modoV: String
@@ -167,12 +190,26 @@ struct Partida: View {
         _fotoFondo = AppStorage(FotoFondo.clave, de: c)
         _materialId = AppStorage(MaterialCarcasa.clave, de: c)
         _paletaId = AppStorage(PaletaBotones.clave, de: c)
+        _tipoBotones = AppStorage(TipoBotones.clave, de: c)
         _tamanoBotones = AppStorage(ClavesAspecto.tamano, de: c)
         _ladoCambiado = AppStorage(ClavesAspecto.lado, de: c)
         _sala = StateObject(wrappedValue: SalaJuego(consola: c))
         _opciones = State(initialValue: juego.map(OpcionesJuego.de) ?? OpcionesJuego.de(c))
         _ocultos = State(initialValue: BotonesSinUsar.ocultos(juego))
     }
+
+    /// La consola tal como se verá al empezar ese juego, para la animación de soplar el cartucho (Soplido.swift).
+    init(quieta juego: Juego, tamano: CGSize) {
+        self.init(juego: juego, graficos: .software, alSalir: {})
+        quieta = true
+        _tamano = State(initialValue: tamano)
+        _escena = State(initialValue: Escena(tamano: tamano, seguro: margenes(), modo: modo, dibujo: dibujoCarcasa, cambiadas: cambiadas,
+                                             consola: consola, ajustes: soloJuego ? [:] : ajustes, soloJuego: soloJuego))
+    }
+
+    /// Dónde sale cada pantalla del juego
+    var sitiosJuego: [CGRect] { escena.colocacion.trozos.map(\.destino) }
+
     @AppStorage private var colorId: String
     @AppStorage private var estiloId: String
     @AppStorage private var opacidad: Double
@@ -180,12 +217,14 @@ struct Partida: View {
     @AppStorage private var fotoFondo: Double
     @AppStorage private var materialId: String
     @AppStorage private var paletaId: String
+    @AppStorage private var tipoBotones: String
     @AppStorage("mandosV") private var datosV = Data()
     @AppStorage("mandosH") private var datosH = Data()
     @AppStorage private var tamanoBotones: Double
     @AppStorage private var ladoCambiado: Bool
     @AppStorage(GiroPantalla.clave) private var giro = GiroPantalla.automatica.rawValue
     @AppStorage(BotonesCarcasa.claveCambios) private var cambiosBotones = 0
+    @AppStorage(BordeCarcasa.claveCambios) private var cambiosMarco = 0
     /// Lo que se está arrastrando ahora, sin guardar
     @State private var provisional: [String: AjusteMando]?
     @State private var pestanaEditor: EditorConsola.Pestana
@@ -211,30 +250,29 @@ struct Partida: View {
     @State private var silenciado = Preferencias.estaSilenciado
     @State private var menu = false
     @State private var editor = false
-    @State private var inicio = Date()
     /// true: eligiendo dónde guardar; false: qué cargar
     @State private var ranuras: Bool?
     /// Dentro del menú: volver atrás o trucos
     @State private var subpanel: Subpanel?
 
-    enum Subpanel { case rebobinar, trucos, logros, sinMandar, calidad, juntos, sinUsar, traduciendo, traducirFoto }
+    enum Subpanel { case rebobinar, trucos, logros, sinMandar, calidad, juntos, camara, sinUsar, traduciendo }
     /// Calidad, filtro y modo rápido de este juego
     @State private var opciones: OpcionesJuego
     @State private var ocultos: Set<BotonesSinUsar.Boton>
     @State private var microEncendido = false
     @State private var sinPermisoMicro = false
-    /// Tiempo jugado de verdad (sin pausas), para preguntar por los botones sin usar
+    /// Tiempo jugado de verdad (sin pausas), para el historial y para preguntar por los botones sin usar
     @State private var jugado: TimeInterval = 0
+    /// La parte de `jugado` que ya está en el historial
+    @State private var apuntado: TimeInterval = 0
     private let reloj = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
     @AppStorage(Preferencias.contador) private var contador = SitioContador.escondido.rawValue
     @Environment(\.colorScheme) private var esquema
     @State private var foto: UIImage?
-    /// Las dos pantallas de la 3DS, para «Traducir juego»
-    @State private var fotoTraducir: UIImage?
-    @State private var imagenTraducir: ImagenJuego?
     @StateObject private var traductor = TraductorEnVivo()
     @StateObject private var sala: SalaJuego
     @StateObject private var logros = AvisosLogros()
+    @StateObject private var camara = CamaraJuego()
     /// Modo Hardcore de RetroAchievements en esta partida: no se puede volver atrás ni hacer trucos
     @State private var duro = false
     @State private var aviso: String?
@@ -259,31 +297,15 @@ struct Partida: View {
                 if let tactil = escena.colocacion.tactil {
                     ZonaTactil(destino: tactil, forma: consola.forma)
                 }
-                if let carcasa = escena.carcasa {
-                    MandosCarcasa(teclas: carcasa.teclas, imagen: imagenBotones(carcasa),
-                                  lienzo: carcasa.imagen, lienzos: carcasa.lienzos,
-                                  extras: escena.extras, consola: consola, ocultos: ocultos,
-                                  soloBotones: carcasa.movida && dibujoCarcasa?.esBasica == true, dibujo: dibujoCarcasa, carcasaEntera: carcasaEntera(carcasa),
-                                  modo: modo, ajustes: ajustes,
-                                  colocando: colocando, alMenu: abrirMenu)
-                    // Debajo del borde, para esconderse en él como los de la carcasa
-                    pequenos
-                    if let dibujo = dibujoCarcasa, !dibujo.esBasica {
-                        BordeEncima(plan: carcasa, dibujo: dibujo, tamano: geo.size)
-                    }
-                } else if !mando.conectado || colocando {
-                    mandos
-                        .opacity(colocando ? 1 : opacidad)
-                        .id("\(estiloId)-\(colorId)")
-                }
-                if escena.carcasa == nil { pequenos }
+                capaBotones(geo.size)
                 medidor
                 if menu { capaMenu(geo.size) }
                 capaAviso(geo.size)
                 CapaLogros(avisos: logros, vista: geo.size, margenes: margenes())
                 if colocando {
                     Colocador(piezas: piezasMovibles, vista: geo.size, margenes: margenes(), ajustes: ajustes,
-                              alMover: { provisional = $0 }, alGuardar: guardarAjustes) {
+                              alMover: { if escena(con: $0).cabeElNombre { provisional = $0 } }, alGuardar: guardarColocado,
+                              alCambiar: consola.unica ? nil : { cambiadas.toggle() }) {
                         provisional = nil
                         colocando = false
                         // Sin juego se vuelve al editor, que es de donde se venía
@@ -297,10 +319,19 @@ struct Partida: View {
             }
             .onAppear { tamano = geo.size; colocar() }
             .onChange(of: geo.size) { _, nuevo in tamano = nuevo; colocar() }
+            // De un lado al otro el tamaño no cambia, pero la cámara sí. La ventana lo dice cuando acaba de girar
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(400))
+                    colocar()
+                }
+            }
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
+        // Al colocar, el primer toque de abajo es para la app y no para cerrarla. Con la barra de inicio escondida iOS no hace caso
+        .persistentSystemOverlays(colocando ? .automatic : .hidden)
+        .defersSystemGestures(on: colocando ? .bottom : [])
         .onChange(of: cambiadas) { _, _ in colocar() }
         .onChange(of: modoV) { _, _ in colocar() }
         .onChange(of: modoH) { _, _ in colocar() }
@@ -310,6 +341,39 @@ struct Partida: View {
         .onChange(of: provisional) { _, _ in colocar() }
         .onChange(of: datosV) { _, _ in colocar() }
         .onChange(of: datosH) { _, _ in colocar() }
+    }
+
+    /// Todo lo que se pulsa y el borde de la carcasa.
+    @ViewBuilder
+    private func capaBotones(_ vista: CGSize) -> some View {
+        if let carcasa = escena.carcasa {
+            MandosCarcasa(teclas: carcasa.teclas.filter { !carcasa.ocultas.contains($0.key) }, imagen: imagenBotones(carcasa),
+                          lienzo: carcasa.imagen, lienzos: carcasa.lienzos,
+                          extras: escena.extras, consola: consola, ocultos: ocultos,
+                          dibujo: dibujoCarcasa, carcasaEntera: carcasaEntera(carcasa),
+                          modo: modo, ajustes: ajustes,
+                          colocando: colocando, alMenu: abrirMenu)
+            // Debajo del borde, para esconderse en él como los de la carcasa
+            pequenos
+            if let dibujo = dibujoCarcasa, conMarco(dibujo) {
+                BordeEncima(plan: carcasa, dibujo: dibujo, pintura: pintura, tamano: vista)
+            }
+        } else if !mando.conectado || colocando {
+            mandos
+                .opacity(colocando ? 1 : opacidad)
+                .id("\(estiloId)-\(colorId)")
+        }
+        if escena.carcasa == nil { pequenos }
+    }
+
+    private var fotoQuieta: some View {
+        ZStack(alignment: .topLeading) {
+            Color.black
+            capaConsola(tamano)
+            capaBotones(tamano)
+        }
+        .frame(width: tamano.width, height: tamano.height)
+        .ignoresSafeArea()
     }
 
     private var pantallaConPausas: some View {
@@ -329,13 +393,17 @@ struct Partida: View {
         .onChange(of: opciones) { _, nuevas in
             guard let juego else { return }
             OpcionesJuego.guardar(nuevas, juego: juego)
-            EmuCore.shared.filtro = nuevas.filtro.motor
+            EmuCore.shared.filtro = nuevas.filtroMotor(consola)
             if consola == .tres { EmuCore.shared.cambiarOpciones(Preferencias.imagenDe3DS(nuevas)) }
             if consola == .ds { EmuCore.shared.cambiarOpciones(Preferencias.imagenDeDS(nuevas)) }
         }
     }
 
     var body: some View {
+        if quieta { fotoQuieta } else { partida }
+    }
+
+    private var partida: some View {
         pantallaConPausas
         .onReceive(reloj) { _ in contarJugado() }
         .onAppear {
@@ -356,6 +424,7 @@ struct Partida: View {
             }
             core.alMarcoSoftware = { VistaSoftware.mostrar($0) }
             if consola == .ds { logros.escuchar() }
+            traductor.pantallas = { pantallasParaTraducir() }
             traductor.alFallar = { texto in
                 avisar(texto, segundos: 4)
                 if subpanel == .traduciendo { cerrarMenu() }
@@ -371,7 +440,9 @@ struct Partida: View {
             UIApplication.shared.isIdleTimerDisabled = false
             DelegadoApp.permitir(.allButUpsideDown)
             traductor.parar()
+            traductor.pantallas = nil
             sala.cerrar()
+            camara.cerrar()
             logros.parar()
             let core = EmuCore.shared
             core.alEmpezar = nil
@@ -393,6 +464,7 @@ struct Partida: View {
             EmuCore.shared.appVisible(nueva != .background)
             EmuCore.shared.pausar(nueva != .active || menu || editor || colocando)
             if nueva == .inactive {
+                apuntarJugado()
                 fotoPausa = menu ? foto : escena.colocacion.trozos.first.flatMap { Momentos.foto(de: $0.destino) }
                 // Necesitan la GPU, que iOS no deja usar cuando la app ya no se ve: se guardan al empezar a irse
                 if consola.conGPU { guardarAlIrse() }
@@ -413,10 +485,12 @@ struct Partida: View {
             VistaSoftware(trozos: escena.colocacion.trozos)
                 .frame(width: vista.width, height: vista.height)
         }
-        if let pantalla = escena.colocacion.trozos.first?.destino, !traductor.rotulos.isEmpty {
-            VistaRotulos(rotulos: traductor.rotulos, zona: pantalla)
-                .frame(width: vista.width, height: vista.height)
-                .allowsHitTesting(false)
+        ForEach(Array(escena.colocacion.trozos.enumerated()), id: \.offset) { _, t in
+            if let puestos = traductor.puestos.first(where: { $0.origen == t.origen }), !puestos.rotulos.isEmpty {
+                VistaRotulos(rotulos: puestos.rotulos, zona: t.destino)
+                    .frame(width: vista.width, height: vista.height)
+                    .allowsHitTesting(false)
+            }
         }
         if juego == nil {
             // Vista previa sin juego: las pantallas en gris oscuro
@@ -432,14 +506,14 @@ struct Partida: View {
     private func capaConsola(_ vista: CGSize) -> some View {
         if let carcasa = escena.carcasa {
             if let dibujo = dibujoCarcasa, dibujo.esBasica {
-                BasicaEncima(plan: carcasa, dibujo: dibujo, pintura: pintura, tamano: vista)
+                BasicaEncima(plan: carcasa, dibujo: dibujo, pintura: pintura, tamano: vista, colocando: colocando)
             } else if let dibujo = dibujoCarcasa {
-                DibujoEncima(plan: carcasa, dibujo: dibujo, tamano: vista)
+                DibujoEncima(plan: carcasa, dibujo: dibujo, tamano: vista, colocando: colocando)
             }
+            if let nombre = escena.nombre, let dibujo = dibujoCarcasa { NombreEncima(sitio: nombre, tema: dibujo.tema) }
         } else {
             // Sin carcasa: el color de la consola alrededor de las pantallas
             FondoConsola(color: color, dibujo: DibujoFondo(rawValue: dibujoId) ?? .lisa,
-                         estilo: EstiloArte(rawValue: estiloId) ?? .clay,
                          pantallas: escena.colocacion.trozos.map(\.destino),
                          foto: FotoFondo.imagen(fotoFondo))
                 .frame(width: vista.width, height: vista.height)
@@ -453,7 +527,8 @@ struct Partida: View {
     private func capaMenu(_ vista: CGSize) -> some View {
         Color.black.opacity(0.55)
             .frame(width: vista.width, height: vista.height)
-            .onTapGesture { cerrarMenu() }
+            // Escribiendo, el primer toque fuera solo cierra el teclado: cerrar el menú perdería lo escrito
+            .onTapGesture { if Teclado.comun.alto > 0 { Teclado.cerrar() } else { cerrarMenu() } }
         if let panel = subpanel, let juego {
             Group {
                 if panel == .rebobinar {
@@ -476,13 +551,13 @@ struct Partida: View {
                                  }, alVolver: { subpanel = nil })
                 } else if panel == .juntos {
                     PanelJugarJuntos(sala: sala, alJugar: cerrarMenu) { subpanel = nil }
+                } else if panel == .camara {
+                    PanelCamara(camara: camara, alJugar: cerrarMenu) { subpanel = nil }
                 } else if panel == .traduciendo {
-                    PanelTraduciendo(traductor: traductor, alJugar: cerrarMenu) {
+                    PanelTraduciendo(traductor: traductor, conGPU: consola.conGPU, alJugar: cerrarMenu) {
                         traductor.parar()
                         cerrarMenu()
                     }
-                } else if panel == .traducirFoto {
-                    PanelTraducirFoto(imagen: imagenTraducir) { subpanel = nil }
                 } else {
                     preguntaSinUsar(juego)
                 }
@@ -499,7 +574,7 @@ struct Partida: View {
             .frame(width: vista.width, height: vista.height)
         } else {
         MenuJuego(titulo: juego?.nombre ?? consola.nombre, consola: consola, tumbado: tumbado, acelerado: acelerado, silenciado: silenciado,
-                  conMicro: consola == .ds && Preferencias.conMicrofono, microEncendido: microEncendido,
+                  conMicro: consola == .ds && Preferencias.conMicrofono, microEncendido: microEncendido, camaraEncendida: camara.fuente != .nada,
                   conMomentos: !enDSi, conLogros: logros.hayLogros, accion: elegirDelMenu)
         .padding(14)
         .frame(width: vista.width, height: vista.height)
@@ -583,22 +658,34 @@ struct Partida: View {
     private var soloJuego: Bool { mando.conectado && juego != nil && !editor && !colocando }
 
     private var dibujoCarcasa: DibujoCarcasa? {
-        soloJuego ? nil : Carcasas.dibujo(tema: temaPuesto, tumbado: tumbado, modo: modo, consola: consola)
+        soloJuego ? nil : Carcasas.dibujo(tema: temaPuesto, tumbado: tumbado, modo: modo, consola: consola, cambiadas: cambiadas)
+    }
+
+    /// Si el usuario quiere el marco con brillo en esa carcasa
+    private func conMarco(_ dibujo: DibujoCarcasa) -> Bool {
+        // Sin leerlo, ponerlo o quitarlo en el editor no volvería a pintar la partida
+        _ = cambiosMarco
+        return BordeCarcasa.puesto(dibujo.tema)
     }
 
     /// Los de la app, a juego con la carcasa
     private var botonesCarcasa: BotonesCarcasa? {
         // Sin leerlo, elegir otros en el editor no volvería a pintar la partida
         _ = cambiosBotones
-        return escena.carcasa == nil ? nil : BotonesCarcasa.de(BotonesCarcasa.hoja(temaPuesto, consola))
+        guard escena.carcasa != nil else { return nil }
+        if let dibujo = dibujoCarcasa, dibujo.esBasica {
+            return BotonesCarcasa(tema: temaPuesto, estilo: 1, basica: pintura)
+        }
+        return BotonesCarcasa.de(BotonesCarcasa.hoja(temaPuesto, consola))
     }
 
-    private var archivoCarcasa: String { dibujoCarcasa?.archivo ?? "" }
+    private var archivoCarcasa: String { dibujoCarcasa?.clave ?? "" }
 
     /// Los colores de la consola básica
     private var pintura: PinturaCarcasa {
         PinturaCarcasa(color: color, paleta: PaletaBotones(rawValue: paletaId) ?? .candy, material: MaterialCarcasa(rawValue: materialId) ?? .plastic,
-                       dibujo: DibujoFondo(rawValue: dibujoId) ?? .lisa, estilo: EstiloArte(rawValue: estiloId) ?? .clay, foto: fotoFondo)
+                       dibujo: DibujoFondo(rawValue: dibujoId) ?? .lisa, estilo: EstiloArte(rawValue: estiloId) ?? .clay, foto: fotoFondo,
+                       botones: TipoBotones(rawValue: tipoBotones) ?? .rubber)
     }
 
     /// De dónde se recortan los botones al pulsarlos
@@ -622,7 +709,7 @@ struct Partida: View {
                 pequeno(b, r.width)
                     .environment(\.aspectoPieza, a.aspecto)
                     .accessibilityLabel(b.nombre)
-                    .opacity(a.estaOculto ? 0.25 : 1)
+                    .opacity(a.estaOculto ? AjusteMando.difuminado : 1)
                     .posicion(x: r.minX, y: r.minY, ancho: r.width, alto: r.height)
             }
         }
@@ -641,16 +728,13 @@ struct Partida: View {
     /// Se está jugando, sin nada encima
     private var viendoJuego: Bool { empezado && !cerrando && !menu && !editor && !colocando && fase == .active }
 
-    /// «Traducir juego». Con dos pantallas o si dibuja la GPU, la traducción se enseña en una foto, como en Android.
+    /// «Traducir juego»
     private func traducir() {
         guard let juego else { return }
         if traductor.encendido {
             traductor.parar()
             cerrarMenu()
             avisar(T("Traducción desactivada"))
-        } else if !consola.unica || consola.conGPU {
-            imagenTraducir = imagenParaTraducir()
-            subpanel = .traducirFoto
         } else if Traductor.idioma == nil {
             cerrarMenu()
             avisar(T("El móvil está en inglés: no hay nada que traducir."), segundos: 4)
@@ -660,10 +744,16 @@ struct Partida: View {
         }
     }
 
-    /// Las pantallas tal como las ha dibujado el procesador o, si las dibuja la GPU, la foto que se hizo al abrir el menú
-    private func imagenParaTraducir() -> ImagenJuego? {
-        if graficos == .software { return EmuCore.shared.marcoActual().flatMap(ImagenJuego.init) }
-        return fotoTraducir?.cgImage.flatMap(ImagenJuego.init)
+    /// Las pantallas que se ven, tal como las ha dibujado el procesador o, si las dibuja la GPU, en una foto de la vista del juego
+    private func pantallasParaTraducir() -> [TraductorEnVivo.Pantalla] {
+        let trozos = escena.colocacion.trozos
+        if graficos == .software {
+            guard let imagen = EmuCore.shared.marcoActual().flatMap(ImagenJuego.init) else { return [] }
+            return trozos.compactMap { t in imagen.recorte(t.origen).map { TraductorEnVivo.Pantalla(origen: t.origen, imagen: $0) } }
+        }
+        return trozos.compactMap { t in
+            PantallaMetal.actual?.foto(de: t.destino)?.cgImage.flatMap(ImagenJuego.init).map { TraductorEnVivo.Pantalla(origen: t.origen, imagen: $0) }
+        }
     }
 
     private func ponerMicro(_ si: Bool) {
@@ -762,6 +852,7 @@ struct Partida: View {
         case .micro:
             cerrarMenu()
             cambiarMicro()
+        case .camara: subpanel = .camara
         case .start:
             cerrarMenu()
             // Con el juego ya en marcha, para que llegue a verlo
@@ -784,6 +875,12 @@ struct Partida: View {
             subpanel = .sinUsar
             menu = true
         }
+    }
+
+    private func apuntarJugado() {
+        guard let juego, empezado, !volviendo else { return }
+        Historial.apuntar(juego, segundos: jugado - apuntado)
+        apuntado = jugado
     }
 
     /// En modo Hardcore hay cosas que no se pueden hacer: se dice y se vuelve al juego.
@@ -843,10 +940,6 @@ struct Partida: View {
         if let arriba = escena.colocacion.trozos.first?.destino {
             foto = Momentos.foto(de: arriba)
         }
-        if graficos != .software {
-            let pantallas = escena.colocacion.trozos.map(\.destino)
-            fotoTraducir = Momentos.foto(de: pantallas.dropFirst().reduce(pantallas.first ?? .zero) { $0.union($1) }, escala: 2)
-        }
         menu = true
     }
 
@@ -856,8 +949,6 @@ struct Partida: View {
         menu = false
         ranuras = nil
         subpanel = nil
-        fotoTraducir = nil
-        imagenTraducir = nil
     }
 
     private func elegir(_ r: Ranura, guardando: Bool) {
@@ -895,6 +986,24 @@ struct Partida: View {
         return ClaveAjuste.separarPequenos(leidos, consola: consola, modo: modo, conCarcasa: con, zona: fija.utiles, vista: tamano)
     }
 
+    private func escena(con ajustes: [String: AjusteMando]) -> Escena {
+        Escena(tamano: tamano, seguro: margenes(), modo: modo, dibujo: dibujoCarcasa, cambiadas: cambiadas, consola: consola, ajustes: ajustes)
+    }
+
+    /// Lo que se ha movido en el editor. Si dejaría a «emesoto.es» sin sitio, se queda como estaba antes de eso.
+    private func guardarColocado(_ nuevos: [String: AjusteMando]) {
+        let nueva = escena(con: nuevos)
+        guard nueva.cabeElNombre else { return guardarAjustes(ajustes) }
+        var todos = nuevos
+        let clave = ClaveAjuste.nombre(consola, modo)
+        // El nombre se queda donde se ha parado, y no debajo del dedo
+        if let r = nueva.nombre, todos[clave]?.x != nil, todos[clave] != AjustesMandos.leer(tumbado ? datosH : datosV)[clave] {
+            todos[clave]?.x = Double(r.midX / max(tamano.width, 1))
+            todos[clave]?.y = Double(r.midY / max(tamano.height, 1))
+        }
+        guardarAjustes(todos)
+    }
+
     private func guardarAjustes(_ nuevos: [String: AjusteMando]) {
         let datos = AjustesMandos.datos(nuevos.filter { $0.value != AjusteMando() })
         if tumbado { datosH = datos } else { datosV = datos }
@@ -903,12 +1012,12 @@ struct Partida: View {
 
     private var mandos: Mandos {
         Mandos(zona: escena.mandos, tumbado: escena.tumbado, consola: consola, modo: modo, alMenu: abrirMenu, ajustes: ajustes,
-               tamano: tamanoBotones, cambiado: ladoCambiado, ocultos: ocultos, colocando: colocando)
+               tamano: tamanoBotones, cambiado: ladoCambiado, ocultos: ocultos, colocando: colocando, seguro: margenes())
     }
 
     /// Todo lo que se puede mover ahora mismo: las pantallas debajo y los botones encima.
     private var piezasMovibles: [PiezaMovible] {
-        let dibujo = Carcasas.dibujo(tema: temaPuesto, tumbado: tumbado, modo: modo, consola: consola)
+        let dibujo = Carcasas.dibujo(tema: temaPuesto, tumbado: tumbado, modo: modo, consola: consola, cambiadas: cambiadas)
         let fija = Escena(tamano: tamano, seguro: margenes(), modo: modo, dibujo: dibujo, cambiadas: cambiadas,
                           consola: consola, ajustes: [:])
         let con = escena.carcasa != nil
@@ -916,7 +1025,7 @@ struct Partida: View {
         var todo: [PiezaMovible] = []
         for (i, t) in escena.colocacion.trozos.enumerated() {
             let tactil = !consola.unica && t.origen == consola.forma.abajo
-            todo.append(PiezaMovible(id: ClaveAjuste.pantalla(i, consola, modo, conCarcasa: con),
+            todo.append(PiezaMovible(id: ClaveAjuste.pantalla(i, consola, modo, conCarcasa: con, cambiadas: cambiadas),
                                      nombre: T(consola.unica ? "Pantalla" : (tactil ? "Pantalla táctil" : "Pantalla de arriba")),
                                      base: fija.colocacion.trozos[i].destino, marco: t.destino, unidad: tamano, pantalla: tactil ? 1 : 0))
         }
@@ -925,34 +1034,50 @@ struct Partida: View {
             var caras: [PiezaMovible] = []
             for t in TeclaCarcasa.allCases {
                 guard let s = plan.teclas[t], let s0 = antes.teclas[t] else { continue }
-                let pieza = PiezaMovible(id: ClaveAjuste.tecla(t, consola, modo), nombre: t.nombre, base: s0.rect, marco: s.rect, unidad: tamano)
+                let clave = ClaveAjuste.tecla(t, consola, modo)
+                let nombre = consola.conSimbolos ? Self.formas[t] ?? t.nombre : t.nombre
+                let pieza = PiezaMovible(id: clave, nombre: nombre, base: s0.rect, marco: s.rect, unidad: tamano,
+                                         ocultables: [BotonOcultable(clave: clave, nombre: nombre)])
                 if t.esCara { caras.append(pieza) } else { todo.append(pieza) }
             }
             if let primera = caras.first {
                 todo.append(PiezaMovible(id: "caras", nombre: caras.map(\.nombre).joined(separator: " "),
                                          base: caras.dropFirst().reduce(primera.base) { $0.union($1.base) },
-                                         marco: caras.dropFirst().reduce(primera.marco) { $0.union($1.marco) }, unidad: tamano, miembros: caras))
+                                         marco: caras.dropFirst().reduce(primera.marco) { $0.union($1.marco) }, unidad: tamano, miembros: caras,
+                                         ocultables: caras.flatMap(\.ocultables)))
             }
             for e in ExtraCarcasa.allCases {
                 guard let r = escena.extras[e], let r0 = fija.extras[e], !oculto(e) else { continue }
-                todo.append(PiezaMovible(id: ClaveAjuste.extra(e, consola, modo), nombre: e.nombre, base: r0, marco: r, unidad: tamano,
-                                         conAspecto: true, seOculta: true))
+                let clave = ClaveAjuste.extra(e, consola, modo)
+                todo.append(PiezaMovible(id: clave, nombre: e.nombre, base: r0, marco: r, unidad: tamano,
+                                         conAspecto: true, ocultables: [BotonOcultable(clave: clave, nombre: e.nombre)]))
             }
         } else {
             let sitios = mandos.marcos(en: tamano)
             for p in PiezaMando.allCases {
                 guard let r = sitios[p], !(p == .cstick && ocultos.contains(.cstick)) else { continue }
-                todo.append(PiezaMovible(id: ClaveAjuste.pieza(p, consola, modo), nombre: p.nombre, base: r.base, marco: r.ahora,
-                                         unidad: escena.mandos.size, conAspecto: true, seOculta: p != .sistema))
+                let clave = ClaveAjuste.pieza(p, consola, modo)
+                let conZ = consola.conZ && !ocultos.contains(p == .gatilloL ? .zl : .zr)
+                let partes = p.partes(consola, conZ: conZ).map { BotonOcultable(clave: clave, parte: $0.boton.rawValue, nombre: $0.nombre) }
+                todo.append(PiezaMovible(id: clave, nombre: p.nombre, base: r.base, marco: r.ahora, unidad: escena.mandos.size, conAspecto: true,
+                                         ocultables: partes.isEmpty ? [BotonOcultable(clave: clave, nombre: p.nombre)] : partes))
             }
         }
         for b in BotonPequeno.de(consola) {
             guard let r = escena.pequenos[b], let r0 = fija.pequenos[b] else { continue }
-            todo.append(PiezaMovible(id: ClaveAjuste.pequeno(b, consola, modo, conCarcasa: con), nombre: b.nombre, base: r0, marco: r,
-                                     unidad: tamano, conAspecto: true, seOculta: b != .menu))
+            let clave = ClaveAjuste.pequeno(b, consola, modo, conCarcasa: con)
+            todo.append(PiezaMovible(id: clave, nombre: b.nombre, base: r0, marco: r, unidad: tamano, conAspecto: true,
+                                     ocultables: b == .menu ? [] : [BotonOcultable(clave: clave, nombre: b.nombre)]))
+        }
+        if let r = escena.nombre, let dibujo, let suyo = dibujo.nombre, let plan = fija.carcasa {
+            todo.append(PiezaMovible(id: ClaveAjuste.nombre(consola, modo), nombre: NombreCarcasa.rotulo, base: plan.enVista(suyo, dibujo), marco: r,
+                                     unidad: tamano, choca: true))
         }
         return todo
     }
+
+    /// Lo que llevan los botones de la PSP en vez de letras
+    private static let formas: [TeclaCarcasa: String] = [.X: "△", .Y: "□", .A: "○", .B: "✕"]
 
     private func oculto(_ e: ExtraCarcasa) -> Bool {
         switch e {
@@ -966,10 +1091,15 @@ struct Partida: View {
     /// El editor va encima de las pantallas del juego, como en Android (mínimo 250 de alto en vertical).
     private func panelEditor(_ vista: CGSize) -> some View {
         // Donde irían las pantallas sin moverlas: si están pequeñas o a un lado, el editor sigue cabiendo
-        let dibujo = Carcasas.dibujo(tema: temaPuesto, tumbado: tumbado, modo: modo, consola: consola)
+        let dibujo = Carcasas.dibujo(tema: temaPuesto, tumbado: tumbado, modo: modo, consola: consola, cambiadas: cambiadas)
         let fija = Escena(tamano: vista, seguro: margenes(), modo: modo, dibujo: dibujo, cambiadas: cambiadas, forma: consola.forma)
         let destinos = fija.colocacion.trozos.map(\.destino)
         var zona = destinos.reduce(destinos.first ?? .zero) { $0.union($1) }
+        // La pantalla pequeña de la DS tumbada va encima de X, Y, A y B: ocupando las dos, el editor los taparía
+        if tumbado, consola == .ds, let grande = destinos.max(by: { $0.width < $1.width }),
+           destinos.contains(where: { $0.width < grande.width * 0.9 }) {
+            zona = grande
+        }
         let m = margenes()
         // Que quepan los cuatro apartados y no se meta debajo de la isla
         let ancho = min(vista.width - m.leading - m.trailing, max(zona.width, tumbado ? 420 : vista.width - 16))
@@ -1022,6 +1152,11 @@ struct Partida: View {
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
             .first
         let m = ventana?.safeAreaInsets ?? .zero
+        switch ventana?.windowScene?.interfaceOrientation {
+        case .landscapeRight: NombreCarcasa.camaraIzquierda = true
+        case .landscapeLeft: NombreCarcasa.camaraIzquierda = false
+        default: NombreCarcasa.camaraIzquierda = nil
+        }
         return EdgeInsets(top: m.top, leading: m.left, bottom: m.bottom, trailing: m.right)
     }
 
@@ -1067,7 +1202,6 @@ struct Partida: View {
         guard let capa, !cerrando, !EmuCore.shared.enMarcha else { return }
         pregunta = nil
         self.volviendo = volviendo
-        inicio = Date()
         let core = EmuCore.shared
         if consola == .ds {
             AjustesDS.preparar()
@@ -1091,8 +1225,12 @@ struct Partida: View {
         guard let juego else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             EmuCore.shared.cargarEstadoDe(Momentos.rapida(juego).estado.path) { bien in
+                if !bien {
+                    // El juego ha empezado desde el principio y pronto guardará encima: el momento se queda en «Antes de empezar de nuevo»
+                    Momentos.guardarAnterior(juego)
+                    avisar(T("No se pudo cargar"))
+                }
                 volviendo = false
-                if !bien { avisar(T("No se pudo cargar")) }
             }
         }
     }
@@ -1130,7 +1268,7 @@ struct Partida: View {
         error = nil
         traductor.parar()
         if empezado, !volviendo {
-            Historial.apuntar(juego, desde: inicio)
+            apuntarJugado()
             if !enDSi { guardarRapida(juego, imagen) }
         }
         EmuCore.shared.cerrar {
@@ -1221,7 +1359,11 @@ struct DibujoEncima: View {
     let plan: PlanCarcasa
     let dibujo: DibujoCarcasa
     let tamano: CGSize
-    private var archivo: String { dibujo.archivo }
+    /// Al colocar, los botones ocultos se ven difuminados
+    var colocando = false
+    /// Alrededor del marco de una pantalla, en píxeles del dibujo
+    private static let sombraMarco: CGFloat = 22
+    private var archivo: String { dibujo.clave }
 
     var body: some View {
         if let imagen = Arte.imagen(archivo, carpeta: "Carcasas") {
@@ -1231,10 +1373,11 @@ struct DibujoEncima: View {
             // y las piezas van aparte
             let limpia = Arte.imagen(archivo, carpeta: "Carcasas/fondo")
             let sitioFondo = limpia == nil ? nil : plan.sitioFondo(tamano)
-            let sueltas = plan.movida || sitioFondo != nil
+            // Si solo se han ajustado los marcos, los botones del dibujo siguen valiendo
+            let sueltas = plan.movida && !plan.ajustada || sitioFondo != nil
             let anillo = Carcasas.conBorde.contains(dibujo.tema) ? Arte.imagen(archivo, carpeta: "Carcasas/borde") : nil
             let tapadas = anillo == nil ? [] : teclasTapadas(unidad)
-            let hoja = sueltas || !tapadas.isEmpty ? Arte.imagen(archivo, carpeta: "Carcasas/piezas") : nil
+            let hoja = sueltas || plan.movida || !tapadas.isEmpty ? Arte.imagen(archivo, carpeta: "Carcasas/piezas") : nil
             ZStack(alignment: .topLeading) {
                 if plan.enMitades, let fondo = Self.borrosa(imagen, archivo: archivo) {
                     // El dibujo desenfocado y más oscuro, por detrás de las mitades
@@ -1249,12 +1392,30 @@ struct DibujoEncima: View {
                 puesta(imagen, archivo, en: sitioFondo)
                 if let limpia, sitioFondo != nil {
                     puesta(limpia, "fondo/\(archivo)", en: sitioFondo)
-                } else if let limpia, plan.movida {
+                } else if let limpia, plan.movida, !(plan.ajustada && DibujoCarcasa.conPanel.contains(dibujo.archivo)) {
                     // Lo que hay detrás de los botones y de los marcos. Los marcos del dibujo siguen valiendo si las pantallas están en su sitio
                     let marcos = plan.pantallasDelDibujo == nil ? dibujo.bordes.map { plan.enVista($0, dibujo) } : []
+                    let cambiados = dibujo.bordes.map { plan.enVista($0, dibujo) }
                     ZStack(alignment: .topLeading) { puesta(limpia, "fondo/\(archivo)") }
                         .frame(width: tamano.width, height: tamano.height, alignment: .topLeading)
-                        .mask(Recortada(agujeros: marcos).fill(style: FillStyle(eoFill: true)))
+                        .mask {
+                            if plan.ajustada {
+                                // Solo cambian los marcos
+                                ZStack {
+                                    if dibujo.cambiada {
+                                        // Con las pantallas cambiadas de sitio cambian mucho más, y se vería la sombra que tenían, sin tocar los botones
+                                        let sombra = Self.sombraMarco * unidad
+                                        Path { p in cambiados.forEach { p.addRect($0.insetBy(dx: -sombra, dy: -sombra)) } }.fill(Color.black)
+                                        Path { p in dibujo.piezas.values.forEach { p.addRect(plan.enVista($0.sitio, dibujo)) } }
+                                            .fill(Color.black).blendMode(.destinationOut)
+                                    }
+                                    Path { p in cambiados.forEach { p.addRect($0) } }.fill(Color.black)
+                                }
+                                .compositingGroup()
+                            } else {
+                                Recortada(agujeros: marcos).fill(style: FillStyle(eoFill: true))
+                            }
+                        }
                 }
                 if let anillo {
                     // Quita el borde que trae pintado, porque va en el filo del móvil. Los marcos de las pantallas no los toca
@@ -1309,13 +1470,9 @@ struct DibujoEncima: View {
                 let r = plan.enVista(hueco, dibujo)
                 Color(hex: 0x0E0C16).frame(width: r.width, height: r.height).offset(x: r.minX, y: r.minY)
             }
-            ForEach(Array(dibujo.marcos.enumerated()), id: \.offset) { _, marco in
-                if let trozo = Self.recortar(hoja, archivo: "piezas/\(archivo)", marco.hoja) {
-                    let r = plan.enVista(marco.sitio, dibujo)
-                    Image(uiImage: trozo).resizable().interpolation(.high)
-                        .frame(width: r.width, height: r.height)
-                        .offset(x: r.minX, y: r.minY)
-                }
+            ForEach(dibujo.marcos.indices, id: \.self) { i in
+                MarcoDibujado(partes: dibujo.partesMarco(i).map { PiezaDibujo(hoja: $0.hoja, sitio: plan.enVista($0.sitio, dibujo)) },
+                              hoja: hoja, nombre: "piezas/\(archivo)")
             }
         }
     }
@@ -1333,11 +1490,12 @@ struct DibujoEncima: View {
     /// Los botones con su borde y su sombra, donde están ahora.
     private func botones(_ hoja: UIImage, _ cuales: [TeclaCarcasa]) -> some View {
         ForEach(cuales, id: \.self) { t in
-            if let s = plan.teclas[t], let s0 = dibujo.teclas[t], let pieza = dibujo.piezas[t],
+            if colocando || !plan.ocultas.contains(t), let s = plan.teclas[t], let s0 = dibujo.teclas[t], let pieza = dibujo.piezas[t],
                let trozo = Self.recortar(hoja, archivo: "piezas/\(archivo)", pieza.hoja) {
                 let k = s.rx / s0.rx
                 Image(uiImage: trozo).resizable().interpolation(.high)
                     .frame(width: pieza.sitio.width * k, height: pieza.sitio.height * k)
+                    .opacity(plan.ocultas.contains(t) ? AjusteMando.difuminado : 1)
                     .offset(x: s.x + (pieza.sitio.minX - s0.x) * k, y: s.y + (pieza.sitio.minY - s0.y) * k)
             }
         }
@@ -1348,12 +1506,14 @@ struct DibujoEncima: View {
 struct BordeEncima: View {
     let plan: PlanCarcasa
     let dibujo: DibujoCarcasa
+    /// Los colores de la consola básica, que son los que toma en ella
+    let pintura: PinturaCarcasa
     let tamano: CGSize
 
     var body: some View {
-        if plan.conBorde,
+        if plan.llenaLaVista,
            let borde = BordeCarcasa.imagen(tamano, unidad: plan.imagen.width / dibujo.ancho, sitio: plan.sitioFondo(tamano) ?? plan.imagen,
-                                           nombre: dibujo.archivo, capas: capas) {
+                                           nombre: dibujo.esBasica ? "\(dibujo.clave)|\(pintura.hashValue)" : dibujo.clave, capas: capas) {
             Image(uiImage: borde).resizable()
                 .frame(width: tamano.width, height: tamano.height)
                 .allowsHitTesting(false)
@@ -1362,18 +1522,26 @@ struct BordeEncima: View {
 
     /// De dónde toma sus colores: el fondo de la carcasa, sin sus piezas.
     private func capas() -> [UIImage] {
+        if dibujo.esBasica { return [ConsolaBasica.fondo(dibujo, pintura)].compactMap { $0 } }
         var carpetas = ["Carcasas", "Carcasas/fondo"]
         if Carcasas.conBorde.contains(dibujo.tema) { carpetas.append("Carcasas/borde") }
-        return carpetas.compactMap { Arte.imagen(dibujo.archivo, carpeta: $0) }
+        return carpetas.compactMap { Arte.imagen(dibujo.clave, carpeta: $0) }
     }
 }
 
 /// El marco oscuro que se pone alrededor del juego cuando el dibujo no trae uno.
 struct VidrioPantalla: View {
     let sitio: CGRect
+    /// En la consola básica, la pantalla que rodea: el marco va en el gris de los otros
+    var pantalla: CGRect?
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 12).fill(Color(hex: 0x0E0C16))
+        RoundedRectangle(cornerRadius: 12).fill(Color(hex: pantalla == nil ? 0x0E0C16 : 0x434347))
+            .overlay {
+                if let pantalla {
+                    RoundedRectangle(cornerRadius: 6).fill(Color(hex: 0x0E0C16)).frame(width: pantalla.width + 3, height: pantalla.height + 3)
+                }
+            }
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.19), lineWidth: 1.5))
             .frame(width: sitio.width, height: sitio.height)
             .offset(x: sitio.minX, y: sitio.minY)
@@ -1396,10 +1564,16 @@ struct MarcosMovidos: View {
         let sinMarco = partida && dibujo.esBasica || hoja == nil
         let marcos: [Int?] = sinMarco ? Array(repeating: nil, count: c.count) : plan.marcosDePantallas(dibujo)
         let orden = c.indices.sorted { c[$0].width > c[$1].width }
-        let montadas = c.count > 1 && c[0].intersects(c[1])
+        let montadas = c.count > 1 && c[0].insetBy(dx: 1, dy: 1).intersects(c[1])
         let suyas = montadas ? (encima ? Array(orden.dropFirst()) : Array(orden.prefix(1))) : (encima ? [] : orden)
         ZStack(alignment: .topLeading) {
-            ForEach(suyas, id: \.self) { i in marco(i, marcos[i]) }
+            if !encima, let comun = marcoComun {
+                Image(uiImage: comun.0).resizable().interpolation(.high)
+                    .frame(width: comun.1.width, height: comun.1.height)
+                    .offset(x: comun.1.minX, y: comun.1.minY)
+            } else {
+                ForEach(suyas, id: \.self) { i in marco(i, marcos[i]) }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .mask(Recortada(agujeros: encima ? suyas.map { c[$0] } : []).fill(style: FillStyle(eoFill: true)))
@@ -1407,28 +1581,67 @@ struct MarcosMovidos: View {
 
     private var partida: Bool { Carcasas.partidas[dibujo.familia] != nil }
 
+    /// El marco que la consola básica tiene alrededor de las dos pantallas a la vez, si siguen juntas.
+    private var marcoComun: (UIImage, CGRect)? {
+        guard partida, dibujo.esBasica, let hoja, let borde = dibujo.bordes.first,
+              case let antes = plan.pantallasDelDibujo ?? plan.cristales, antes.count == 2, plan.cristales.count == 2,
+              let trozo = DibujoEncima.recortar(hoja, archivo: nombre, borde) else { return nil }
+        let de = antes[0].union(antes[1])
+        let a = plan.cristales[0].union(plan.cristales[1])
+        guard de.width > 0, de.height > 0 else { return nil }
+        func mover(_ r: CGRect) -> CGRect {
+            CGRect(x: a.minX + (r.minX - de.minX) * a.width / de.width, y: a.minY + (r.minY - de.minY) * a.height / de.height,
+                   width: r.width * a.width / de.width, height: r.height * a.height / de.height)
+        }
+        for (r, ahora) in zip(antes.map(mover), plan.cristales) {
+            guard abs(r.minX - ahora.minX) < 2, abs(r.maxX - ahora.maxX) < 2, abs(r.minY - ahora.minY) < 2, abs(r.maxY - ahora.maxY) < 2 else { return nil }
+        }
+        return (trozo, mover(plan.enVista(borde, dibujo)))
+    }
+
     @ViewBuilder
     private func marco(_ i: Int, _ indice: Int?) -> some View {
-        if let indice, let hoja, let (origen, sitio) = recorte(indice),
-           let trozo = DibujoEncima.recortar(hoja, archivo: nombre, origen) {
+        if let indice, let hoja, dibujo.esBasica || dibujo.marcos.indices.contains(indice) {
             if !partida, dibujo.huecos.indices.contains(indice) {
                 let h = plan.conPantalla(i, dibujo.huecos[indice], dibujo)
                 Color(hex: 0x0E0C16).frame(width: h.width, height: h.height).offset(x: h.minX, y: h.minY)
             }
-            let r = plan.conPantalla(i, sitio, dibujo)
-            Image(uiImage: trozo).resizable().interpolation(.high)
-                .frame(width: r.width, height: r.height)
-                .offset(x: r.minX, y: r.minY)
+            MarcoDibujado(partes: partes(indice).map { PiezaDibujo(hoja: $0.hoja, sitio: plan.conPantalla(i, $0.sitio, dibujo)) }, hoja: hoja, nombre: nombre)
         } else {
-            VidrioPantalla(sitio: plan.cristales[i].insetBy(dx: -5, dy: -5))
+            VidrioPantalla(sitio: plan.cristales[i].insetBy(dx: -5, dy: -5), pantalla: dibujo.esBasica ? plan.cristales[i] : nil)
         }
     }
 
     /// De dónde se recorta y qué parte del dibujo es.
-    private func recorte(_ indice: Int) -> (CGRect, CGRect)? {
-        if dibujo.esBasica { return (dibujo.bordes[indice], dibujo.bordes[indice]) }
-        guard dibujo.marcos.indices.contains(indice) else { return nil }
-        return (dibujo.marcos[indice].hoja, dibujo.marcos[indice].sitio)
+    private func partes(_ indice: Int) -> [PiezaDibujo] {
+        if dibujo.esBasica { return [PiezaDibujo(hoja: dibujo.bordes[indice], sitio: dibujo.bordes[indice])] }
+        return dibujo.partesMarco(indice)
+    }
+}
+
+/// Un marco puesto en la vista, por partes de arriba abajo. Se juntan en píxeles enteros, para que no se vea una raya entre ellas.
+struct MarcoDibujado: View {
+    let partes: [PiezaDibujo]
+    let hoja: UIImage
+    /// Con el que se guardan sus recortes
+    let nombre: String
+
+    var body: some View {
+        ForEach(partes.indices, id: \.self) { i in
+            if let trozo = DibujoEncima.recortar(hoja, archivo: nombre, partes[i].hoja) {
+                let s = partes[i].sitio
+                let arriba: CGFloat = i == 0 ? s.minY : Self.entero(s.minY)
+                let abajo: CGFloat = i == partes.count - 1 ? s.maxY : Self.entero(s.maxY)
+                Image(uiImage: trozo).resizable().interpolation(.high)
+                    .frame(width: s.width, height: max(0, abajo - arriba))
+                    .offset(x: s.minX, y: arriba)
+            }
+        }
+    }
+
+    private static func entero(_ y: CGFloat) -> CGFloat {
+        let escala = UIScreen.main.scale
+        return (y * escala).rounded() / escala
     }
 }
 
@@ -1438,13 +1651,16 @@ struct BasicaEncima: View {
     let dibujo: DibujoCarcasa
     let pintura: PinturaCarcasa
     let tamano: CGSize
+    /// Al colocar, los botones ocultos se ven difuminados
+    var colocando = false
 
     var body: some View {
         let todo = CGRect(origin: .zero, size: tamano)
         let sueltas = plan.movida ? ConsolaBasica.carcasa(dibujo, pintura, soloBotones: true) : nil
+        let estirado = plan.estirada ? plan.sitioFondo(tamano) : nil
         ZStack(alignment: .topLeading) {
             // El plástico liso, donde el dibujo no llega
-            if !plan.imagen.insetBy(dx: -1, dy: -1).contains(todo),
+            if estirado == nil, !plan.imagen.insetBy(dx: -1, dy: -1).contains(todo),
                let placa = ConsolaBasica.placa(tumbado: tamano.width > tamano.height, pintura) {
                 Image(uiImage: placa).resizable().interpolation(.high).scaledToFill()
                     .frame(width: tamano.width, height: tamano.height)
@@ -1454,12 +1670,13 @@ struct BasicaEncima: View {
             }
             // Si se ha movido algo, el mismo dibujo sin nada encima
             if let imagen = plan.movida ? ConsolaBasica.fondo(dibujo, pintura) : ConsolaBasica.carcasa(dibujo, pintura) {
+                let sitio = estirado ?? plan.imagen
                 Image(uiImage: imagen).resizable().interpolation(.high)
-                    .frame(width: plan.imagen.width, height: plan.imagen.height)
-                    .offset(x: plan.imagen.minX, y: plan.imagen.minY)
+                    .frame(width: sitio.width, height: sitio.height)
+                    .offset(x: sitio.minX, y: sitio.minY)
             }
             if plan.movida {
-                MarcosMovidos(plan: plan, dibujo: dibujo, hoja: sueltas, nombre: "\(dibujo.archivo)|\(pintura.hashValue)", encima: false)
+                MarcosMovidos(plan: plan, dibujo: dibujo, hoja: sueltas, nombre: "\(dibujo.clave)|\(pintura.hashValue)", encima: false)
             } else {
                 ForEach(Array(plan.vidrios.enumerated()), id: \.offset) { _, c in VidrioPantalla(sitio: c) }
             }
@@ -1469,26 +1686,23 @@ struct BasicaEncima: View {
         .overlay(alignment: .topLeading) {
             if plan.movida, let sueltas {
                 ZStack(alignment: .topLeading) {
-                    MarcosMovidos(plan: plan, dibujo: dibujo, hoja: sueltas, nombre: "\(dibujo.archivo)|\(pintura.hashValue)", encima: true)
-                    botones(sueltas)
+                    MarcosMovidos(plan: plan, dibujo: dibujo, hoja: sueltas, nombre: "\(dibujo.clave)|\(pintura.hashValue)", encima: true)
+                    botones
                 }
             }
         }
         .allowsHitTesting(false)
     }
 
-    /// Los botones pintados, donde están ahora.
-    private func botones(_ sueltas: UIImage) -> some View {
+    /// Los botones pintados con su hueco en la carcasa, donde están ahora.
+    private var botones: some View {
         ForEach(TeclaCarcasa.allCases, id: \.self) { t in
-            if let s = plan.teclas[t] {
-                let lienzo = plan.lienzos[t] ?? plan.imagen
-                // Un poco más que el botón, por su borde
-                let r = s.rect.insetBy(dx: -s.rx * 0.06, dy: -s.ry * 0.06)
-                Image(uiImage: sueltas).resizable().interpolation(.high)
-                    .frame(width: lienzo.width, height: lienzo.height)
-                    .offset(x: lienzo.minX - r.minX, y: lienzo.minY - r.minY)
-                    .frame(width: r.width, height: r.height, alignment: .topLeading)
-                    .clipShape(Capsule())
+            if colocando || !plan.ocultas.contains(t), let s = plan.teclas[t], let suelta = BotonesBase.suelta(t, dibujo, pintura) {
+                let aire: CGFloat = min(s.rx, s.ry) * (BotonesBase.sitio - 1)
+                let r = s.rect.insetBy(dx: -aire, dy: -aire)
+                Image(uiImage: suelta).resizable().interpolation(.high)
+                    .frame(width: r.width, height: r.height)
+                    .opacity(plan.ocultas.contains(t) ? AjusteMando.difuminado : 1)
                     .offset(x: r.minX, y: r.minY)
             }
         }
@@ -1601,8 +1815,8 @@ final class PantallaSoftware: UIView {
     func mostrar(_ imagen: CGImage) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Los filtros ya traen la imagen ampliada: el último paso a la pantalla va suave
-        let ampliar: CALayerContentsFilter = EmuCore.shared.filtro == .nitido ? .nearest : .linear
+        // Los filtros ya traen la imagen ampliada: el último paso a la pantalla va suave. La original no se mezcla nunca
+        let ampliar: CALayerContentsFilter = EmuCore.shared.filtro == .original ? .nearest : .linear
         for capa in capas {
             if capa.magnificationFilter != ampliar { capa.magnificationFilter = ampliar }
             capa.contents = imagen

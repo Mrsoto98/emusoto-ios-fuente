@@ -16,8 +16,24 @@ final class TraductorEnVivo: ObservableObject {
         case soloPantalla
     }
 
+    /// Lo que se ve de una pantalla de la consola. `origen`: qué trozo es de la imagen del juego
+    struct Pantalla {
+        let origen: CGRect
+        let imagen: ImagenJuego
+    }
+
+    /// Lo que va encima de una pantalla
+    struct Puestos: Equatable {
+        let origen: CGRect
+        var rotulos: [Rotulo]
+    }
+
     @Published private(set) var estado = Estado.leyendo
-    @Published private(set) var rotulos: [Rotulo] = []
+    /// En el que está el juego. nil hasta que se averigua
+    @Published private(set) var idioma: IdiomaJuego?
+    @Published private(set) var puestos: [Puestos] = []
+    /// Las pantallas que se ven, sin nada encima
+    var pantallas: (() -> [Pantalla])?
     /// Se ve el juego, sin menús encima
     var jugando = false
     var alFallar: ((String) -> Void)?
@@ -30,13 +46,24 @@ final class TraductorEnVivo: ObservableObject {
     private var indice: IndiceTextos?
     private var seguidor: SeguidorDialogo?
     private var nombres: [Character: String] = [:]
+    private var consola = Consola.gb
+    private var detector = DetectorIdioma(nil, conJapones: false)
+    /// Ya se puede traducir lo que hay en la pantalla
+    private var preparado = false
+    /// El último texto del juego que se ha visto. Los siguientes suelen ir detrás
+    private var ultimoHallado = 0
+    /// El tiempo de la traducción también cuenta el de juego
+    private var jugado = false
 
     private static let maximoJuego = 64 * 1024 * 1024
     /// El texto que hay en la pantalla espera a que acaben estos, así que no pueden ser muchos
     private static let deUnaVez = 4
+    /// Cuántos textos se preparan por adelantado mientras se juega
+    private static let siguientes = 40
     private static let quieto: TimeInterval = 0.4
     /// Con menos letras, muchos textos del juego se parecen
     private static let corto = 25
+    private static let cortoJapones = 10
     /// La fila de la pantalla de la primera línea de un diálogo, y las letras que caben en una
     private static let primeraFila = 14
     private static let lineaLarga = 26
@@ -46,6 +73,10 @@ final class TraductorEnVivo: ObservableObject {
     func empezar(_ juego: Juego) {
         guard !encendido else { return }
         estado = .leyendo
+        preparado = false
+        jugado = false
+        detector = DetectorIdioma(idioma, conJapones: Traductor.leeJapones)
+        consola = juego.consola
         EmuCore.shared.leerMemoria = juego.consola == .gb
         mirando = Task { [weak self] in await self?.vigilar { try await $0.mirar() } }
         preparando = Task { [weak self] in await self?.vigilar { try await $0.traducirTodo(juego) } }
@@ -57,8 +88,9 @@ final class TraductorEnVivo: ObservableObject {
         mirando?.cancel()
         preparando = nil
         mirando = nil
-        rotulos = []
+        puestos = []
         ultimos = [:]
+        vistas = []
         EmuCore.shared.leerMemoria = false
         Traductor.cerrar()
     }
@@ -77,18 +109,30 @@ final class TraductorEnVivo: ObservableObject {
     // MARK: El juego entero
 
     private func traducirTodo(_ juego: Juego) async throws {
-        try await Traductor.preparar { self.estado = .descargando }
+        try await prepararIdioma()
         try Task.checkCancellation()
+        // Buscar los textos de un juego grande tarda, y mientras ya se puede traducir lo que hay en la pantalla
+        let deCartucho = juego.consola == .gb || juego.consola == .gba
+        preparado = !deCartucho
         estado = .leyendo
         if textos == nil {
-            let archivo = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("Traducciones/\(juego.consola.rawValue)-\(juego.nombre)-\(Traductor.idioma ?? "").tsv")
+            let carpeta = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Traducciones")
+            let nombre = "\(juego.consola.rawValue)-\(juego.nombre)"
+            let archivo = carpeta.appendingPathComponent("\(nombre)-\(Traductor.idioma ?? "").tsv")
             let url = juego.url
             let maximo = Self.maximoJuego
+            let comprime = juego.consola == .gba
             let leido = await Task.detached(priority: .userInitiated) { () -> (TextosJuego, IndiceTextos)? in
-                let tam = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                guard tam <= maximo, let datos = try? Data(contentsOf: url), let t = TextosJuego.leer([UInt8](datos)) else { return nil }
-                return (t, IndiceTextos(t.textos, escritos: t.escritos))
+                let hallados: TextosJuego?
+                if deCartucho {
+                    let tam = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    guard tam <= maximo, let datos = try? Data(contentsOf: url) else { return nil }
+                    let bytes = [UInt8](datos)
+                    hallados = TextosJuego.leer(bytes) ?? (comprime ? ArchivosJuego.leer(bytes) : nil)
+                } else {
+                    hallados = TextosJuego.leer(url, guardarEn: carpeta, nombre: nombre)
+                }
+                return hallados.map { ($0, IndiceTextos($0.textos, escritos: $0.escritos)) }
             }.value
             try Task.checkCancellation()
             if let (t, i) = leido {
@@ -98,21 +142,69 @@ final class TraductorEnVivo: ObservableObject {
                 textos = t
             }
         }
+        // Si tiene los textos de los dos, se ve jugando cuáles enseña
+        if idioma == nil, let idiomas = textos?.idiomas, idiomas.count == 1, let suyo = idiomas.first {
+            detector = DetectorIdioma(suyo, conJapones: Traductor.leeJapones)
+            idioma = suyo
+        }
+        try await prepararIdioma()
+        preparado = true
         guard let todos = textos?.textos, let diccionario else {
             estado = .soloPantalla
             return
         }
-        let faltan = todos.filter { diccionario[$0] == nil }
+        // Los del idioma que el juego no enseña no se traducen, si es que ya se sabe cuál es
+        let japoneses = todos.map(Japones.esta)
+        var suyos = todos.indices.filter { japoneses[$0] == (idioma == .japones) }
+        if suyos.isEmpty { suyos = Array(todos.indices) }
+        if suyos.contains(where: { japoneses[$0] }) {
+            guard Traductor.leeJapones else {
+                estado = .soloPantalla
+                return
+            }
+            try await Traductor.prepararJapones { self.estado = .descargando }
+        }
+        var faltan = Set(suyos.filter { diccionario[todos[$0]] == nil })
+        // Por dónde va la vuelta a todos los textos
+        var vuelta = 0
         let inicio = Date()
-        for i in stride(from: 0, to: faltan.count, by: Self.deUnaVez) {
-            let quedan = i < 50 ? nil : Int(-inicio.timeIntervalSinceNow * Double(faltan.count - i) / Double(i))
-            estado = .traduciendo(hechos: todos.count - faltan.count + i, total: todos.count, quedan: quedan)
-            let algunos = Array(faltan[i..<min(i + Self.deUnaVez, faltan.count)])
-            let traducidos = try await Traductor.traducir(algunos)
+        var hechos = 0
+        while !faltan.isEmpty {
+            // Primero, lo que va detrás del texto que se está viendo
+            var algunos = Array((ultimoHallado...(ultimoHallado + Self.siguientes)).filter(faltan.contains).prefix(Self.deUnaVez))
+            if algunos.isEmpty {
+                // La 3DS y la PSP no le dejan nada al traductor: el resto espera a que se deje de jugar
+                if consola.conGPU, jugando {
+                    estado = .traduciendo(hechos: suyos.count - faltan.count, total: suyos.count, quedan: nil)
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                while algunos.count < Self.deUnaVez, vuelta < todos.count {
+                    if faltan.contains(vuelta) { algunos.append(vuelta) }
+                    vuelta += 1
+                }
+                // No puede pasar, pero sin esto no acabaría nunca
+                if algunos.isEmpty { break }
+            }
+            let sinCuenta = hechos < 50 || (consola.conGPU && jugado)
+            let quedan = sinCuenta ? nil : Int(-inicio.timeIntervalSinceNow * Double(faltan.count) / Double(hechos))
+            estado = .traduciendo(hechos: suyos.count - faltan.count, total: suyos.count, quedan: quedan)
+            let originales = algunos.map { todos[$0] }
+            let traducidos = try await Traductor.traducir(originales)
             try Task.checkCancellation()
-            diccionario.anadir(Array(zip(algunos, traducidos)))
+            diccionario.anadir(Array(zip(originales, traducidos)))
+            faltan.subtract(algunos)
+            hechos += algunos.count
         }
         estado = .listo
+    }
+
+    private func prepararIdioma() async throws {
+        if detector.lector == .japones {
+            try await Traductor.prepararJapones { self.estado = .descargando }
+        } else {
+            try await Traductor.preparar { self.estado = .descargando }
+        }
     }
 
     // MARK: Lo que hay en la pantalla
@@ -121,21 +213,27 @@ final class TraductorEnVivo: ObservableObject {
         var pokemon = PantallaPokemon()
         while !Task.isCancelled {
             guard jugando, estado != .descargando else {
-                if !rotulos.isEmpty { rotulos = [] }
+                if !puestos.isEmpty { puestos = [] }
+                vistas = []
                 try await Task.sleep(nanoseconds: 200_000_000)
                 continue
             }
+            jugado = true
             var bloques: [PantallaPokemon.Bloque]?
             if textos?.alfabeto == .pokemonGB, let memoria = EmuCore.shared.memoria() { bloques = pokemon.leer([UInt8](memoria)) }
-            let nuevos: [Rotulo]?
+            var nuevos: [Puestos]?
             if let bloques {
-                nuevos = try await rotular(bloques)
-            } else {
-                nuevos = estado == .leyendo ? nil : try await rotularImagen()
+                if let pantalla = pantallas?().first {
+                    nuevos = [Puestos(origen: pantalla.origen, rotulos: try await rotular(bloques, pantalla))]
+                } else {
+                    nuevos = []
+                }
+            } else if preparado {
+                nuevos = try await rotularImagen()
             }
             try Task.checkCancellation()
             // Mientras se traducía se ha podido abrir el menú
-            if let nuevos, jugando, nuevos != rotulos { rotulos = nuevos }
+            if let nuevos, jugando, nuevos != puestos { puestos = nuevos }
             // Hasta que un diálogo diga dónde está la pantalla, se lee la imagen como en cualquier otro juego
             try await Task.sleep(nanoseconds: bloques == nil ? 350_000_000 : (escribiendo ? 40_000_000 : 100_000_000))
         }
@@ -153,9 +251,7 @@ final class TraductorEnVivo: ObservableObject {
         ahora.timeIntervalSince(ultimos[texto] ?? ahora) >= (Self.termina(texto) ? 0.15 : Self.quieto)
     }
 
-    private static func termina(_ texto: String) -> Bool { texto.last.map { ".!?…".contains($0) } ?? false }
-
-    private func imagen() -> ImagenJuego? { EmuCore.shared.marcoActual().flatMap(ImagenJuego.init) }
+    private static func termina(_ texto: String) -> Bool { texto.last.map { ".!?…。！？」".contains($0) } ?? false }
 
     /// El juego está escribiendo en el cuadro donde habla la gente, y la traducción tiene que ir a su ritmo
     private var escribiendo = false
@@ -168,10 +264,10 @@ final class TraductorEnVivo: ObservableObject {
         var lineas: [Rotulo.Linea] = []
     }
 
-    private func rotular(_ bloques: [PantallaPokemon.Bloque]) async throws -> [Rotulo] {
+    private func rotular(_ bloques: [PantallaPokemon.Bloque], _ pantalla: Pantalla) async throws -> [Rotulo] {
         let ahora = Date()
         recordar(bloques.map(\.texto), ahora)
-        guard let imagen = imagen() else { return [] }
+        let imagen = pantalla.imagen
         let dialogo = bloques.first(where: \.esDialogo)
         escribiendo = dialogo.map { !acabado($0.texto, ahora) } ?? false
         var nuevos: [Rotulo] = []
@@ -180,7 +276,7 @@ final class TraductorEnVivo: ObservableObject {
             let tinte = colores(imagen, caja)
             // El traductor tarda, y mientras no se tiene que ver la frase anterior
             let contenido = try await contenido(dialogo, acabado: acabado(dialogo.texto, ahora)) {
-                self.rotulos = [Rotulo(caja: caja, colores: tinte, filas: 2, texto: "", lineas: [])]
+                self.puestos = [Puestos(origen: pantalla.origen, rotulos: [Rotulo(caja: caja, colores: tinte, filas: 2, texto: "", lineas: [])])]
             }
             dialogoTapado = contenido != nil
             if let c = contenido { nuevos.append(Rotulo(caja: caja, colores: tinte, filas: 2, texto: c.masLarga, lineas: c.lineas, flecha: dialogo.flecha)) }
@@ -247,7 +343,7 @@ final class TraductorEnVivo: ObservableObject {
         case nil:
             // Se traducirá cuando esté acabado
             guard acabado else { return indice == nil ? nil : Contenido() }
-            guard indice?.bienLeido(dialogo.texto) != false else { return nil }
+            guard bienLeido(dialogo.texto) else { return nil }
             return contenido(dialogo, try await traducirAhora(dialogo.texto, alTraducir))
         }
     }
@@ -286,32 +382,88 @@ final class TraductorEnVivo: ObservableObject {
         return nuevo
     }
 
-    private func rotularImagen() async throws -> [Rotulo] {
-        guard let imagen = imagen() else { return [] }
-        let bloques = try await imagen.leerTextos()
-        let ahora = Date()
-        recordar(bloques.map(\.texto), ahora)
-        var nuevos: [Rotulo] = []
-        for b in bloques {
-            // Las opciones de un menú van una debajo de otra, pero cada una por su cuenta
-            let menu = b.lineas.compactMap { l in palabraDeMenu(l.texto).map { Rotulo(imagen, caja: l.caja, filas: 1, texto: $0) } }
-            if !menu.isEmpty {
-                nuevos += menu
-                continue
-            }
-            if let r = try await rotulo(b, imagen, acabado: acabado(b.texto, ahora)) { nuevos.append(r) }
+    /// Lo que se vio en cada pantalla la última vez
+    private struct Vista {
+        let origen: CGRect
+        let pixeles: [UInt32]
+        let bloques: [TextoLeido]
+        var rotulos: [Rotulo]
+    }
+
+    private var vistas: [Vista] = []
+
+    private func rotularImagen() async throws -> [Puestos] {
+        // Cada pantalla tiene sus textos, y juntas se mezclarían
+        var nuevas: [(vista: Vista, imagen: ImagenJuego)] = []
+        for p in pantallas?() ?? [] {
+            let vieja = vistas.first { $0.origen == p.origen }
+            // Leer es lo que más tarda, y muchas veces una de las pantallas está quieta
+            let bloques: [TextoLeido]
+            if let vieja, vieja.pixeles == p.imagen.pixeles { bloques = vieja.bloques } else { bloques = try await p.imagen.leerTextos(detector.lector) }
+            nuevas.append((Vista(origen: p.origen, pixeles: p.imagen.pixeles, bloques: bloques, rotulos: vieja?.rotulos ?? []), p.imagen))
         }
-        // La caja sale un poco distinta cada vez, y se vería temblar
-        return nuevos.map { nuevo in rotulos.first { $0.parecido(a: nuevo) } ?? nuevo }
+        let distinta = nuevas.contains { n in vistas.first { $0.origen == n.vista.origen }?.pixeles != n.vista.pixeles }
+        if distinta, try await averiguar(nuevas.map(\.imagen), nuevas.flatMap { $0.vista.bloques.map(\.texto) }) {
+            vistas = []
+            return []
+        }
+        let ahora = Date()
+        recordar(nuevas.flatMap { $0.vista.bloques.map(\.texto) }, ahora)
+        for i in nuevas.indices {
+            var hechos: [Rotulo] = []
+            for b in nuevas[i].vista.bloques { hechos += try await rotulos(b, nuevas[i].imagen, ahora) }
+            // La caja sale un poco distinta cada vez, y se vería temblar
+            let viejos = nuevas[i].vista.rotulos
+            nuevas[i].vista.rotulos = hechos.map { nuevo in viejos.first { $0.parecido(a: nuevo) } ?? nuevo }
+        }
+        vistas = nuevas.map(\.vista)
+        return vistas.map { Puestos(origen: $0.origen, rotulos: $0.rotulos) }
+    }
+
+    /// Dice si el juego ha resultado estar en el otro idioma, y hay que volver a leer la imagen
+    private func averiguar(_ imagenes: [ImagenJuego], _ leidos: [String]) async throws -> Bool {
+        let mirarOtro = detector.ver(leidos)
+        if mirarOtro {
+            let antes = detector.lector
+            var otros: [String] = []
+            for i in imagenes { otros += try await i.leerTextos(detector.otro).map(\.texto) }
+            detector.comparar(otros)
+            if detector.lector != antes {
+                // El diccionario del japonés solo se baja cuando hace falta
+                if detector.lector == .japones {
+                    let estadoAntes = estado
+                    defer { if estado == .descargando { estado = estadoAntes } }
+                    try await Traductor.prepararJapones {
+                        self.estado = .descargando
+                        self.puestos = []
+                    }
+                }
+                idioma = detector.hallado
+                return true
+            }
+        }
+        if let hallado = detector.hallado, hallado != idioma { idioma = hallado }
+        return false
+    }
+
+    private func rotulos(_ b: TextoLeido, _ imagen: ImagenJuego, _ ahora: Date) async throws -> [Rotulo] {
+        // Las opciones de un menú van una debajo de otra, pero cada una por su cuenta
+        let menu = b.lineas.compactMap { l in palabraDeMenu(l.texto).map { Rotulo(imagen, caja: l.caja, filas: 1, texto: $0, corto: Japones.esta(en: l.texto)) } }
+        if !menu.isEmpty { return menu }
+        return [try await rotulo(b, imagen, acabado: acabado(b.texto, ahora))].compactMap { $0 }
     }
 
     private func rotulo(_ b: TextoLeido, _ imagen: ImagenJuego, acabado: Bool) async throws -> Rotulo? {
-        let minimo: Float = b.texto.count < Self.corto ? 0.75 : 0.5
+        let japones = Japones.esta(en: b.texto)
+        let minimo: Float = b.texto.count < (japones ? Self.cortoJapones : Self.corto) ? 0.75 : 0.5
         let hecha = acabado && Traductor.idioma == "es" && FrasesHechas.alEspanol(b.texto) != nil
         guard !hecha, let indice, let hallado = await buscar(b.texto, minimo, acabado) else {
-            return try await traduccion(de: b.texto, minimo: minimo, acabado: acabado, traducirYa: TextosJuego.esIngles(b.texto))
-                .map { Rotulo(imagen, caja: b.caja, filas: b.lineas.count, texto: $0) }
+            let enJapones = Traductor.leeJapones && Japones.mereceTraducir(b.texto)
+            let traducirYa = enJapones || TextosJuego.esIngles(b.texto) || (textos?.alfabeto.esPokemon != true && TextosJuego.esLetrero(b.texto))
+            return try await traduccion(de: b.texto, minimo: minimo, acabado: acabado, traducirYa: traducirYa)
+                .map { Rotulo(imagen, caja: b.caja, filas: b.lineas.count, texto: $0, corto: japones) }
         }
+        ultimoHallado = hallado.sitio
         nombres.merge(NombresJuego.leer(hallado.texto, b.texto)) { $1 }
         let guardada: String
         if let g = diccionario?[hallado.texto] { guardada = g } else { guardada = try await Traductor.traducir(hallado.texto) }
@@ -319,7 +471,7 @@ final class TraductorEnVivo: ObservableObject {
         // Muchos juegos cortan ellos solos las líneas al escribirlas. Entonces solo hay una, o no son las de la pantalla
         guard let sitios = LineasTexto.localizar(lineas, b.lineas.map(\.texto), maximo: 0.3)?.sitios else {
             let parte = NombresJuego.rellenar(LineasTexto.parte(hallado.texto, b.texto, guardada), nombres)
-            return Rotulo(imagen, caja: b.caja, filas: b.lineas.count, texto: parte)
+            return Rotulo(imagen, caja: b.caja, filas: b.lineas.count, texto: parte, corto: japones)
         }
         let cortadas = cortar(hallado.texto, lineas, guardada).map { NombresJuego.rellenar($0, nombres) }
         let puestas = zip(b.lineas, sitios).map { l, s in
@@ -335,23 +487,26 @@ final class TraductorEnVivo: ObservableObject {
 
     /// Las palabras y frases hechas solo están en español
     private func palabraDeMenu(_ texto: String) -> String? {
-        guard Traductor.idioma == "es" else { return nil }
+        guard Traductor.idioma == "es" else { return Japones.esta(en: texto) ? PalabrasJapones.especie(texto) : nil }
         if let palabra = PalabrasMenu.alEspanol(texto) { return texto.hasSuffix("/") ? palabra + "/" : palabra }
         // Los ataques, los tipos y los objetos solo son de los Pokémon
-        let alfabeto = textos?.alfabeto
-        return alfabeto == .pokemonGB || alfabeto == .pokemonGBA ? NombresPokemon.alEspanol(texto) : nil
+        return textos?.alfabeto.esPokemon == true ? NombresPokemon.alEspanol(texto) : nil
     }
+
+    /// De los Pokémon se conocen todos los textos: lo que lleva otras palabras se leyó mal. De los demás puede haber algunos sin encontrar
+    private func bienLeido(_ texto: String) -> Bool { textos?.alfabeto.esPokemon != true || indice?.bienLeido(texto) != false }
 
     /// La traducción de un texto que se ve entero. nil si es mejor esperar o no traducirlo
     private func traduccion(de texto: String, minimo: Float, acabado: Bool, traducirYa: Bool) async throws -> String? {
         if acabado, Traductor.idioma == "es", let hecha = FrasesHechas.alEspanol(texto) { return hecha }
         if let hallado = await buscar(texto, minimo, acabado) {
+            ultimoHallado = hallado.sitio
             nombres.merge(NombresJuego.leer(hallado.texto, texto)) { $1 }
             let guardada: String
             if let g = diccionario?[hallado.texto] { guardada = g } else { guardada = try await Traductor.traducir(hallado.texto) }
             return NombresJuego.rellenar(LineasTexto.parte(hallado.texto, texto, guardada), nombres)
         }
-        guard acabado, traducirYa, indice?.bienLeido(texto) != false else { return nil }
+        guard acabado, traducirYa, bienLeido(texto) else { return nil }
         return try await Traductor.traducir(texto)
     }
 }

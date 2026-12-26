@@ -2,22 +2,91 @@ import SwiftUI
 
 /// Dibujos del fondo de la consola cuando se juega sin carcasa (ShellPattern y ConsoleFramePainter.kt en Android).
 enum DibujoFondo: String, CaseIterable, Identifiable {
-    case lisa, relieve, rayas, confeti, hexagonos, circuito, camuflaje, carbono
+    case lisa, hexagonos, topografico, facetas, cubos, olas, hojas, galaxia
 
     var id: String { rawValue }
 
     var nombre: String {
         switch self {
         case .lisa: T("Lisa")
-        case .relieve: T("Relieve")
-        case .rayas: T("Rayas")
-        case .confeti: T("Confeti")
         case .hexagonos: T("Hexágonos")
-        case .circuito: T("Circuito")
-        case .camuflaje: T("Camuflaje")
-        case .carbono: T("Carbono")
+        case .topografico: T("Topográfico")
+        case .facetas: T("Facetas")
+        case .cubos: T("Cubos")
+        case .olas: T("Olas")
+        case .hojas: T("Hojas")
+        case .galaxia: T("Galaxia")
         }
     }
+
+    /// Su lámina. Los demás no tienen dibujo o los pinta `FondoConsola`.
+    var lamina: String? {
+        switch self {
+        case .lisa, .hexagonos: nil
+        case .topografico: "pattern-topographic"
+        case .facetas: "pattern-facets"
+        case .cubos: "pattern-cubes"
+        case .olas: "pattern-waves"
+        case .hojas: "pattern-leaves"
+        case .galaxia: "pattern-galaxy"
+        }
+    }
+}
+
+/// Las láminas de los dibujos y de los materiales: grises, donde el gris medio deja el color como está, y cubren la consola entera.
+/// Se preparan con arte/scripts/mkdibujos.py, en el repositorio de Android (PatternSheets.kt es lo mismo allí). Las de los colores mezclados,
+/// que salen de mkcolores.py, van a color y ocupan el sitio del color liso.
+@MainActor
+enum Laminas {
+    private static let leidas: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 4
+        return cache
+    }()
+
+    /// Vienen de pie. Tumbadas se trasponen, sin girarlas, para que la luz siga viniendo de arriba a la izquierda.
+    static func imagen(_ nombre: String, tumbada: Bool) -> UIImage? {
+        let clave = "\(nombre)|\(tumbada)" as NSString
+        if let leida = leidas.object(forKey: clave) { return leida }
+        guard let url = Arte.url(nombre, carpeta: "Carcasas/base"), let original = UIImage(contentsOfFile: url.path) else { return nil }
+        let hecha = tumbada ? traspuesta(original) ?? original : original
+        leidas.setObject(hecha, forKey: clave)
+        return hecha
+    }
+
+    private static func traspuesta(_ original: UIImage) -> UIImage? {
+        guard let cg = original.cgImage else { return nil }
+        let ancho = cg.height
+        let alto = cg.width
+        guard let ctx = CGContext(data: nil, width: ancho, height: alto, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        // Aquí la altura se cuenta desde abajo: la esquina de arriba a la izquierda se queda en su sitio
+        ctx.concatenate(CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: CGFloat(ancho), ty: CGFloat(alto)))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        return ctx.makeImage().map { UIImage(cgImage: $0) }
+    }
+
+    /// Lo que ocupa la lámina para cubrir ese tamaño, centrada.
+    static func sitio(_ lamina: CGSize, en tamano: CGSize, aumento: CGFloat) -> CGRect {
+        let escala = max(tamano.width / lamina.width, tamano.height / lamina.height) * aumento
+        let w = lamina.width * escala
+        let h = lamina.height * escala
+        return CGRect(x: (tamano.width - w) / 2, y: (tamano.height - h) / 2, width: w, height: h)
+    }
+
+    private static var pequenas: [String: UIImage] = [:]
+
+    /// Un color mezclado en pequeño, para la lista de colores.
+    static func muestra(_ nombre: String) -> UIImage? {
+        if let hecha = pequenas[nombre] { return hecha }
+        guard let url = Arte.url(nombre, carpeta: "Carcasas/base"),
+              let hecha = UIImage(contentsOfFile: url.path)?.preparingThumbnail(of: CGSize(width: 192, height: 288)) else { return nil }
+        pequenas[nombre] = hecha
+        return hecha
+    }
+
+    /// Las muestras, que van aumentadas, la enseñan siempre de pie
+    static func vaTumbada(_ tamano: CGSize, aumento: CGFloat) -> Bool { tamano.width > tamano.height && aumento == 1 }
 }
 
 /// Números al azar que salen siempre iguales con la misma semilla (así el dibujo no se mueve).
@@ -87,7 +156,8 @@ enum FotoFondo {
 struct FondoConsola: View {
     let color: ColorCarcasa
     let dibujo: DibujoFondo
-    let estilo: EstiloArte
+    /// Cuánto más grande que de costumbre es el dibujo, para las muestras
+    var aumento: CGFloat = 1
     /// Pantallas (en puntos de la vista); se dejan huecas
     var pantallas: [CGRect] = []
     /// Foto propia: tapa el color y el dibujo
@@ -104,6 +174,9 @@ struct FondoConsola: View {
                 let h = foto.size.height * escala
                 ctx.draw(Image(uiImage: foto), in: CGRect(x: (tamano.width - w) / 2, y: (tamano.height - h) / 2, width: w, height: h))
             } else {
+                if let nombre = color.lamina, let mezcla = Laminas.imagen(nombre, tumbada: Laminas.vaTumbada(tamano, aumento: aumento)) {
+                    ctx.draw(Image(uiImage: mezcla), in: Laminas.sitio(mezcla.size, en: tamano, aumento: aumento))
+                }
                 pintar(dibujo, en: &ctx, tamano: tamano)
             }
             // Marco de las pantallas, con la luz en el borde de abajo
@@ -129,58 +202,6 @@ struct FondoConsola: View {
         switch dibujo {
         case .lisa:
             break
-
-        case .relieve:
-            // El estante del estilo, teñido del color de la consola y repetido en espejo
-            guard let arte = Arte.tenida(estilo.pieza("shelf"), color: color.base) else { break }
-            let escala = max(w, h) / max(arte.size.width, arte.size.height)
-            let aw = arte.size.width * escala
-            let ah = arte.size.height * escala
-            let imagen = ctx.resolve(Image(uiImage: arte))
-            var fila = 0
-            var y: CGFloat = 0
-            while y < h {
-                var columna = 0
-                var x: CGFloat = 0
-                while x < w {
-                    var copia = ctx
-                    copia.translateBy(x: x + (columna % 2 == 1 ? aw : 0), y: y + (fila % 2 == 1 ? ah : 0))
-                    copia.scaleBy(x: columna % 2 == 1 ? -1 : 1, y: fila % 2 == 1 ? -1 : 1)
-                    copia.draw(imagen, in: CGRect(x: 0, y: 0, width: aw, height: ah))
-                    x += aw
-                    columna += 1
-                }
-                y += ah
-                fila += 1
-            }
-
-        case .rayas:
-            var x = -h
-            var rayas = Path()
-            while x < w + h {
-                rayas.move(to: CGPoint(x: x, y: h))
-                rayas.addLine(to: CGPoint(x: x + h, y: 0))
-                x += 38
-            }
-            ctx.stroke(rayas, with: tono(claro, 0.4), lineWidth: 13)
-
-        case .confeti:
-            var azar = Azar(7)
-            let colores: [UInt32] = [claro, oscuro, 0xF7EEDB, claro]
-            let celda: CGFloat = 24
-            var y: CGFloat = 0
-            while y < h {
-                var x: CGFloat = 0
-                while x < w {
-                    let c = colores[azar.entero(colores.count)]
-                    let cx = x + azar.decimal() * celda
-                    let cy = y + azar.decimal() * celda
-                    let r = 1.6 + azar.decimal() * 2.4
-                    ctx.fill(Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)), with: .color(Color(hex: c)))
-                    x += celda
-                }
-                y += celda
-            }
 
         case .hexagonos:
             var azar = Azar(3)
@@ -210,75 +231,12 @@ struct FondoConsola: View {
                 fila += 1
             }
 
-        case .circuito:
-            var azar = Azar(11)
-            let celda: CGFloat = 16
-            let pistas = Int(w * h / (celda * celda) / 9)
-            for _ in 0..<pistas {
-                var x = CGFloat(azar.entero(Int(w / celda) + 1)) * celda
-                var y = CGFloat(azar.entero(Int(h / celda) + 1)) * celda
-                let relleno = azar.entero(4) == 0 ? tono(claro, 1) : tono(oscuro, 0.63)
-                let dx: CGFloat = azar.siOno() ? 1 : -1
-                let dy: CGFloat = azar.siOno() ? 1 : -1
-                var linea = Path()
-                var puntos = Path(ellipseIn: CGRect(x: x - 3.6, y: y - 3.6, width: 7.2, height: 7.2))
-                linea.move(to: CGPoint(x: x, y: y))
-                for paso in 0..<3 {
-                    let largo = CGFloat(1 + azar.entero(3)) * celda
-                    if paso <= 1 { x += dx * largo }
-                    if paso >= 1 { y += dy * largo }
-                    linea.addLine(to: CGPoint(x: x, y: y))
-                }
-                puntos.addEllipse(in: CGRect(x: x - 3.6, y: y - 3.6, width: 7.2, height: 7.2))
-                ctx.stroke(linea, with: relleno, style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
-                ctx.fill(puntos, with: relleno)
-            }
-
-        case .camuflaje:
-            var azar = Azar(5)
-            let colores = [tono(oscuro, 0.69), tono(claro, 0.63), tono(oscuro, 0.38)]
-            let manchas = max(Int(w * h / 2600), 12)
-            for _ in 0..<manchas {
-                let x = azar.decimal() * w
-                let y = azar.decimal() * h
-                let relleno = colores[azar.entero(colores.count)]
-                var mancha = Path()
-                for _ in 0..<4 {
-                    let r = 9 + azar.decimal() * 17
-                    let izq = x + (azar.decimal() - 0.5) * 56 - r * 1.5
-                    let arriba = y + (azar.decimal() - 0.5) * 26 - r * 0.8
-                    let der = x + (azar.decimal() - 0.5) * 20 + r * 1.5
-                    let abajo = y + (azar.decimal() - 0.5) * 10 + r * 0.8
-                    mancha.addEllipse(in: CGRect(x: izq, y: arriba, width: max(der - izq, 1), height: max(abajo - arriba, 1)))
-                }
-                // Los óvalos de una mancha se unen en una sola forma
-                ctx.fill(mancha, with: relleno, style: FillStyle(eoFill: false))
-            }
-
-        case .carbono:
-            let celda: CGFloat = 7
-            var encima = Path()
-            var debajo = Path()
-            var brillo = Path()
-            var fila = 0
-            while CGFloat(fila) * celda < h {
-                var columna = 0
-                while CGFloat(columna) * celda < w {
-                    // Dos hilos de tela que pasan uno por encima del otro
-                    let r = CGRect(x: CGFloat(columna) * celda, y: CGFloat(fila) * celda, width: celda, height: celda)
-                    if (columna + fila) % 4 < 2 {
-                        encima.addRect(r)
-                        brillo.addRect(CGRect(x: r.minX, y: r.minY, width: celda, height: celda * 0.35))
-                    } else {
-                        debajo.addRect(r)
-                    }
-                    columna += 1
-                }
-                fila += 1
-            }
-            ctx.fill(encima, with: tono(oscuro, 0.66))
-            ctx.fill(debajo, with: tono(oscuro, 0.25))
-            ctx.fill(brillo, with: tono(claro, 0.22))
+        case .topografico, .facetas, .cubos, .olas, .hojas, .galaxia:
+            guard let nombre = dibujo.lamina,
+                  let lamina = Laminas.imagen(nombre, tumbada: Laminas.vaTumbada(tamano, aumento: aumento)) else { break }
+            var encima = ctx
+            encima.blendMode = .overlay
+            encima.draw(Image(uiImage: lamina), in: Laminas.sitio(lamina.size, en: tamano, aumento: aumento))
         }
     }
 }

@@ -56,21 +56,24 @@ enum CopiaAjustes: String {
                 Preferencias.sonido: .si, Preferencias.silenciado: .si, Preferencias.volumen: .numero, Preferencias.retraso: .texto,
                 Preferencias.interpolacion: .texto, Preferencias.microfono: .texto,
                 Preferencias.fuerzaVibracion: .numero, Preferencias.mandoNintendo: .si, Preferencias.trucos: .si,
-                "vibracion": .si, "graficos3ds": .numero, "marcoJuegos": .texto, GiroPantalla.clave: .texto, OrdenEstante.clave: .texto,
+                "vibracion": .si, "graficos3ds": .numero, "marcoJuegos": .texto, Soplido.clave: .si, GiroPantalla.clave: .texto, OrdenEstante.clave: .texto,
                 AjustesDS.claveIdioma: .texto, AjustesDS.claveNombre: .texto, AjustesDS.claveColor: .numero,
                 CuentaLogros.claveDuro: .si, CuentaLogros.clavePresencia: .si, CuentaLogros.claveRetos: .si, CuentaLogros.claveProgreso: .si,
                 CuentaLogros.claveMarcas: .si,
                 AjustesDS.claveMes: .numero, AjustesDS.claveDia: .numero, DSi.claveSiempre: .si,
             ]
             for tema in BotonesCarcasa.temas { c[BotonesCarcasa.clave(tema)] = .numero }
+            for tema in Carcasas.temas.map(\.id) + [Carcasas.basica] { c[BordeCarcasa.clave(tema)] = .si }
             for consola in Consola.allCases {
                 c[consola.claveModoV] = .texto
                 c[consola.claveModoH] = .texto
                 c[consola.claveTema] = .texto
                 c[consola.claveTemaGuardado] = .texto
                 c[consola.claveCambiadas] = .si
+                c[ConsolasGuardadas.clave(consola)] = .datos
                 c["opciones.\(consola.rawValue)"] = .datos
-                for clave in [ClavesAspecto.color, ClavesAspecto.estilo, ClavesAspecto.dibujo, MaterialCarcasa.clave, PaletaBotones.clave] {
+                for clave in [ClavesAspecto.color, ClavesAspecto.estilo, ClavesAspecto.dibujo, MaterialCarcasa.clave, PaletaBotones.clave,
+                              TipoBotones.clave] {
                     c[ClavesAspecto.de(clave, consola)] = .texto
                 }
                 c[ClavesAspecto.de(ClavesAspecto.opacidad, consola)] = .numero
@@ -100,7 +103,7 @@ enum CopiaAjustes: String {
               todo["app"] as? String == Self.marca, let valores = todo["valores"] as? [String: Any] else { throw Fallo.noEsCopia }
         guard todo["tipo"] as? String == rawValue else { throw Fallo.otraCopia }
         let antigua = (todo["version"] as? Int ?? 1) < 2
-        let temas = Set(Consola.allCases.filter(\.conBasica).map(\.claveTema))
+        let temas = Set(Consola.allCases.filter { $0 != .psp }.map(\.claveTema))
         for (clave, tipo) in claves {
             if let v = valores[clave], tipo.vale(v) {
                 UserDefaults.standard.set(v, forKey: clave)
@@ -110,6 +113,8 @@ enum CopiaAjustes: String {
                 UserDefaults.standard.removeObject(forKey: clave)
             }
         }
+        // Puede traer la consola de piezas o una carcasa que ya no está
+        Consola.cambiarCarcasasQuitadas()
         // Una copia de antes trae los botones sin separar por modos
         AjustesMandos.separarModos()
     }

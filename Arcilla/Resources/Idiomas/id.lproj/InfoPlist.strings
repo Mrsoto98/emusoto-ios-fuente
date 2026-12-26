@@ -1,2 +1,3 @@
-"NSMicrophoneUsageDescription" = "Untuk game DS yang memintamu meniup atau berbicara. Suaranya hanya dipakai game: tidak direkam atau dikirim.";
+"NSMicrophoneUsageDescription" = "Untuk meniup kartrid game GBA dan untuk game DS yang memintamu meniup atau berbicara. Suaranya tidak direkam atau dikirim.";
 "NSLocalNetworkUsageDescription" = "Untuk main bareng ponsel lain di Wi-Fi-mu, di game DS dan 3DS.";
+"NSCameraUsageDescription" = "Agar kamera 3DS melihat hal yang sama dengan kamera iPhone-mu. Gambarnya hanya dipakai game: tidak dikirim.";

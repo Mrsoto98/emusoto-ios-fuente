@@ -95,6 +95,7 @@ struct TarjetaAjustesDS: View {
                 Spacer()
                 TextField("emusoto", text: $nombre)
                     .multilineTextAlignment(.trailing)
+                    .submitLabel(.done)
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .onChange(of: nombre) { _, n in if n.count > 10 { nombre = String(n.prefix(10)) } }
             }

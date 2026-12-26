@@ -46,10 +46,12 @@ typedef NS_ENUM(NSInteger, EmuGraficos) {
 
 /// Cómo se amplía la imagen de DS, GBA y Game Boy (en 3DS y PSP no se usa).
 typedef NS_ENUM(NSInteger, EmuFiltro) {
-    EmuFiltroNitido NS_SWIFT_NAME(nitido) = 0,
+    EmuFiltroOriginal NS_SWIFT_NAME(original) = 0,
     EmuFiltroSuave NS_SWIFT_NAME(suave) = 1,
     EmuFiltroLCD NS_SWIFT_NAME(lcd) = 2,
     EmuFiltroCRT NS_SWIFT_NAME(crt) = 3,
+    /// «Mejorar los dibujos» de la DS: redibuja el 2D y deja el 3D en HD como está
+    EmuFiltroDibujos NS_SWIFT_NAME(dibujos) = 4,
 };
 
 /// Ids de botón de libretro (RETRO_DEVICE_ID_JOYPAD_*)
@@ -155,6 +157,11 @@ typedef NS_ENUM(NSInteger, EmuBoton) {
 - (void)salirDeSala;
 /// Los nombres de quienes están en la sala, o nil si no se está en ninguna.
 - (nullable NSArray<NSString *> *)miembrosDeSala;
+
+/// Lo que ven las cámaras de la 3DS, en RGBA de 32 bits, hasta que se ponga otra cosa. nil: nada. Desde cualquier hilo.
+/// `llenar`: ocupa toda la imagen aunque se corten los bordes. Si no, se ve entera, con blanco alrededor.
+- (void)ponerCamara:(nullable NSData *)pixeles ancho:(NSInteger)ancho alto:(NSInteger)alto llenar:(BOOL)llenar
+    NS_SWIFT_NAME(ponerCamara(_:ancho:alto:llenar:));
 
 - (void)boton:(EmuBoton)boton pulsado:(BOOL)pulsado;
 /// Cierra la DS o, si está cerrada, la abre.

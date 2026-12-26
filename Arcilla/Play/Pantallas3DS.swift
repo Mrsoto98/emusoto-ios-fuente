@@ -131,6 +131,18 @@ enum Pantallas3DS {
                           tactil: cambiadas ? destinoA : destinoB)
     }
 
+    /// Los sitios de las pantallas al cambiarlas. Si las dos se ven igual de grandes, cada una conserva su tamaño en el sitio de la otra.
+    /// Si no, cada una toma el del sitio al que va.
+    static func alReves(_ a: CGRect, _ b: CGRect) -> (CGRect, CGRect) {
+        guard abs(a.height - b.height) <= a.height * 0.05 else { return (a, b) }
+        if a.maxX <= b.midX {
+            return (CGRect(x: a.minX, y: a.minY, width: b.width, height: a.height),
+                    CGRect(x: b.maxX - a.width, y: b.minY, width: a.width, height: b.height))
+        }
+        return (CGRect(x: b.minX, y: a.minY, width: b.width, height: b.height),
+                CGRect(x: a.minX, y: b.maxY - a.height, width: a.width, height: a.height))
+    }
+
     /// El rectángulo más grande con esa forma dentro de la caja, centrado.
     static func encajar(_ caja: CGRect, _ proporcion: CGFloat) -> CGRect {
         let w = min(caja.width, caja.height * proporcion)
@@ -179,6 +191,14 @@ struct PiezaDibujo: Equatable {
     let sitio: CGRect
 }
 
+/// Filas del dibujo que se hacen más altas o más bajas: dónde están en la imagen y dónde se usan.
+struct FranjaDibujo: Equatable {
+    let desde: ClosedRange<CGFloat>
+    let hasta: ClosedRange<CGFloat>
+
+    var aumento: CGFloat { (hasta.upperBound - hasta.lowerBound) / (desde.upperBound - desde.lowerBound) }
+}
+
 /// Un dibujo de consola entera (Resources/Carcasas/index.json). Medidas en píxeles del dibujo.
 struct DibujoCarcasa {
     let familia: String
@@ -199,8 +219,33 @@ struct DibujoCarcasa {
     var cruz: CruzCarcasa? = nil
     /// La tapa de la palanca, que puede ser más pequeña que su botón si la rodea un aro. La mide arte/scripts/mkpalancas.py, en emesoto
     var tapa: CruzCarcasa? = nil
+    /// Dónde va «emesoto.es» sin moverlo. No viene en el dibujo: lo pone la app (NombreCarcasa)
+    var nombre: CGRect? = nil
+    /// Lo que el nombre no puede tapar: altavoces, tornillos y luces
+    var fijos: [CGRect] = []
+    /// Cómo se estira la imagen antes de usarla (ver `ajustado`). Vacío: se usa tal cual
+    var franjas: [FranjaDibujo] = []
+    /// Los huecos y los marcos antes de estirarlo
+    var huecosDibujados: [CGRect] = []
+    var marcosDibujados: [PiezaDibujo] = []
+    /// Para la 3DS con la pantalla de abajo en el sitio de la de arriba: no tienen la misma forma
+    var cambiada = false
     var archivo: String { "\(familia)-\(tema)" }
+    /// Con la que se guardan sus imágenes ya estiradas
+    var clave: String { cambiada ? archivo + Self.marcaCambiada : archivo }
+    private static let marcaCambiada = "#cambiada"
+    /// El archivo de una `clave`
+    static func archivo(_ clave: String) -> String { clave.replacingOccurrences(of: marcaCambiada, with: "") }
     var esBasica: Bool { tema == Carcasas.basica }
+    /// De qué consola es
+    var consola: Consola {
+        if familia.hasPrefix("3ds") { return .tres }
+        if familia.hasPrefix("nds") { return .ds }
+        if familia.hasPrefix("psp") { return .psp }
+        return familia.hasPrefix("gba") ? .gba : .gb
+    }
+    /// Con △ ○ ✕ □ en vez de X A B Y, en la básica
+    var conFormas: Bool { familia.hasPrefix("psp") }
 
     /// La franja más alta del dibujo sin botones ni pantallas: con ella se tapa lo que el dibujo no cubre.
     var plastico: CGRect? {
@@ -216,6 +261,119 @@ struct DibujoCarcasa {
         // Los lados son redondos y transparentes
         let r = CGRect(x: b.minX + b.width * 0.07, y: mejor.0 + 2, width: b.width * 0.86, height: mejor.1 - mejor.0 - 4)
         return r.height >= 12 && r.width >= 40 ? r : nil
+    }
+
+    /// Las pantallas de los dibujos que `ajustado` puede cambiar, de arriba abajo: ancho entre alto
+    private static let proporciones: [String: [CGFloat]] = [
+        "ndsvi": [4.0 / 3, 4.0 / 3], "ndsvga": [4.0 / 3, 4.0 / 3], "ndsvgb": [4.0 / 3, 4.0 / 3], "ndsv1": [4.0 / 3],
+        "3dsvga": [5.0 / 3, 4.0 / 3], "3dsvgb": [5.0 / 3, 4.0 / 3], "3dsv1": [5.0 / 3],
+    ]
+    /// Más o menos lo que hay entre un hueco y su pantalla, en píxeles del dibujo
+    private static let margenHueco: CGFloat = 5
+    private static let margenLiso: CGFloat = 6
+    /// L y R de la básica tienen una sombra alrededor
+    private static let margenBasica: CGFloat = 20
+    /// Cuánto se puede coger de la parte lisa
+    private static let parteLisa: CGFloat = 0.75
+    /// Dónde acaba la parte lisa en los dibujos con un logo o un personaje encima de los botones, que no se puede aplastar. 0: no hay
+    private static let finLiso: [String: CGFloat] = [:]
+    /// Dibujos con un panel oscuro alrededor de las pantallas que no está en Carcasas/fondo: los marcos se ajustan encima, tal como están
+    static let conPanel: Set<String> = []
+
+    /// El mismo dibujo con las pantallas más altas (CaseArt.fitted en Android). Muchos huecos se dibujaron más anchos que las pantallas de la
+    /// consola, y el juego tenía franjas negras a los lados. La altura sale de la parte lisa que hay entre las pantallas y los botones, así que
+    /// los botones no se mueven. Si no hay bastante, crecen lo que se pueda.
+    /// - cambiadas: con las formas de las pantallas al revés. Entonces una se acorta, y le deja su sitio a la otra
+    func ajustado(cambiadas: Bool = false) -> DibujoCarcasa {
+        var igual = self
+        igual.cambiada = cambiadas
+        let arribaDel3DS: CGFloat = 5.0 / 3
+        let abajoDel3DS: CGFloat = 4.0 / 3
+        guard let normales = Self.proporciones[familia], huecos.count == normales.count, franjas.isEmpty,
+              let arribaTeclas = teclas.values.map({ $0.y - $0.ry }).min() else { return igual }
+        let suyas: [CGFloat] = cambiadas ? normales.map { $0 == arribaDel3DS ? abajoDel3DS : arribaDel3DS } : normales
+        let orden = huecos.sorted { $0.minY < $1.minY }
+        let m = Self.margenHueco
+        let faltan: [CGFloat] = zip(orden, suyas).map { h, p in
+            let falta: CGFloat = (h.width - m * 2) / p + m * 2 - h.height
+            return cambiadas ? falta : max(0, falta)
+        }
+        let crecen: CGFloat = faltan.filter { $0 > 0 }.reduce(0, +)
+        let menguan: CGFloat = faltan.filter { $0 < 0 }.reduce(0, +)
+        let inicio = ((bordes.isEmpty ? huecos : bordes).map(\.maxY).max() ?? 0) + Self.margenLiso
+        let fin = min(arribaTeclas - (esBasica ? Self.margenBasica : Self.margenLiso), Self.finLiso[archivo] ?? .greatestFiniteMagnitude)
+        let sitio = (fin - inicio) * Self.parteLisa
+        guard crecen - menguan >= 2, sitio > 0 else { return igual }
+        let parte: CGFloat = crecen > 0 ? min(1, (sitio - menguan) / crecen) : 1
+
+        var hechas: [FranjaDibujo] = []
+        var desde: CGFloat = 0
+        var hasta: CGFloat = 0
+        func poner(_ limite: CGFloat, _ altura: CGFloat) {
+            hechas.append(FranjaDibujo(desde: desde...limite, hasta: hasta...(hasta + altura)))
+            desde = limite
+            hasta += altura
+        }
+        for (h, falta) in zip(orden, faltan) {
+            poner(h.minY, h.minY - desde)
+            poner(h.maxY, h.height + (falta > 0 ? falta * parte : falta))
+        }
+        poner(inicio, inicio - desde)
+        poner(fin, fin - hasta)
+        poner(alto, alto - desde)
+
+        func y(_ v: CGFloat) -> CGFloat {
+            guard let f = hechas.first(where: { v <= $0.desde.upperBound }) ?? hechas.last else { return v }
+            return f.hasta.lowerBound + (v - f.desde.lowerBound) * f.aumento
+        }
+        func mover(_ r: CGRect) -> CGRect { CGRect(x: r.minX, y: y(r.minY), width: r.width, height: y(r.maxY) - y(r.minY)) }
+        return DibujoCarcasa(familia: familia, tema: tema, ancho: ancho, alto: alto, huecos: huecos.map(mover), teclas: teclas, cuerpo: cuerpo,
+                             piezas: piezas, marcos: marcos.map { PiezaDibujo(hoja: $0.hoja, sitio: mover($0.sitio)) }, bordes: bordes.map(mover),
+                             cruz: cruz, tapa: tapa, nombre: nombre.map { $0.offsetBy(dx: 0, dy: y($0.midY) - $0.midY) }, fijos: fijos.map(mover),
+                             franjas: hechas, huecosDibujados: huecos, marcosDibujados: marcos, cambiada: cambiadas)
+    }
+
+    /// El marco de una pantalla, cortado donde empieza y donde acaba su hueco si el dibujo está estirado, para que tenga el mismo grosor
+    /// que en el dibujo (CaseArt.frameParts en Android).
+    func partesMarco(_ i: Int) -> [PiezaDibujo] {
+        guard marcos.indices.contains(i) else { return [] }
+        let marco = marcos[i]
+        guard huecos.indices.contains(i), huecosDibujados.indices.contains(i), marcosDibujados.indices.contains(i) else { return [marco] }
+        let h = marco.hoja
+        let s = marco.sitio
+        let hueco = huecos[i]
+        let corte1: CGFloat = h.minY + (huecosDibujados[i].minY - marcosDibujados[i].sitio.minY).rounded()
+        let corte2: CGFloat = h.minY + (huecosDibujados[i].maxY - marcosDibujados[i].sitio.minY).rounded()
+        guard corte1 > h.minY, corte2 > corte1, corte2 < h.maxY else { return [marco] }
+        func parte(_ a: CGFloat, _ b: CGFloat, _ desde: CGFloat, _ hasta: CGFloat) -> PiezaDibujo {
+            PiezaDibujo(hoja: CGRect(x: h.minX, y: a, width: h.width, height: b - a),
+                        sitio: CGRect(x: s.minX, y: desde, width: s.width, height: hasta - desde))
+        }
+        return [parte(h.minY, corte1, s.minY, hueco.minY), parte(corte1, corte2, hueco.minY, hueco.maxY), parte(corte2, h.maxY, hueco.maxY, s.maxY)]
+    }
+
+    /// Una imagen con la forma del dibujo, con las pantallas donde las dejó `ajustado`.
+    func estirar(_ imagen: UIImage) -> UIImage {
+        guard !franjas.isEmpty else { return imagen }
+        let tamano = CGSize(width: imagen.size.width * imagen.scale, height: imagen.size.height * imagen.scale)
+        let k = tamano.height / alto
+        let formato = UIGraphicsImageRendererFormat()
+        formato.scale = 1
+        formato.opaque = false
+        return UIGraphicsImageRenderer(size: tamano, format: formato).image { lienzo in
+            let ctx = lienzo.cgContext
+            ctx.interpolationQuality = .high
+            for f in franjas {
+                let arriba = (f.hasta.lowerBound * k).rounded()
+                let abajo = (f.hasta.upperBound * k).rounded()
+                ctx.saveGState()
+                ctx.clip(to: CGRect(x: 0, y: arriba, width: tamano.width, height: abajo - arriba))
+                // La imagen entera cada vez, para que las filas de los dos lados de un corte se mezclen igual
+                imagen.draw(in: CGRect(x: 0, y: (f.hasta.lowerBound - f.desde.lowerBound * f.aumento) * k,
+                                       width: tamano.width, height: tamano.height * f.aumento))
+                ctx.restoreGState()
+            }
+        }
     }
 }
 
@@ -235,31 +393,15 @@ enum Carcasas {
     static let libresPropios: [String: CGRect] = {
         func alto(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> CGRect { CGRect(x: x / 1024, y: y / 1536, width: w / 1024, height: h / 1536) }
         func ancho(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> CGRect { CGRect(x: x / 1536, y: y / 1024, width: w / 1536, height: h / 1024) }
-        var todos: [String: CGRect] = [
-            // Encima del personaje
-            "psph-dragonball": CGRect(x: 1310.0 / 1536, y: 434.0 / 864, width: 180.0 / 1536, height: 44.0 / 864),
+        return [
+            // Debajo del nombre de la app, que está donde van siempre
+            "gbav-base": alto(305, 795, 414, 60),
+            // Entre L y R, que están más abajo que en las otras para que quepan las pantallas enteras
+            "ndsvga-base": alto(301, 901, 422, 84), "ndsvgb-base": alto(301, 901, 422, 84), "ndsv1-base": alto(301, 598, 422, 84),
+            "3dsv-base": alto(305, 850, 414, 80), "3dsvgb-base": alto(305, 816, 414, 84),
+            // Encima de las pantallas: debajo están los altavoces
+            "ndsh-base": ancho(540, 195, 456, 105),
         ]
-        for tema in ["plata", "fuego", "hoja", "azul", "amarilla"] { todos["gbah-\(tema)"] = ancho(8, 290, 172, 155) }
-        for tema in ["blastoise", "gengar", "pikachu"] {
-            todos["gbah-\(tema)"] = ancho(30, 396, 230, 78)
-            todos["gbh-\(tema)"] = ancho(90, 330, 220, 138)
-        }
-        for tema in ["mewtwo", "mew2", "charizard", "charmander", "squirtle", "blastoise2", "bulbasaur", "venusaur"] {
-            todos["gbh-\(tema)"] = ancho(90, 330, 220, 138)
-            todos["gbah-\(tema)"] = ancho(30, 396, 230, 78)
-            // Debajo del personaje, que está justo bajo la pantalla
-            todos["gbv-\(tema)"] = alto(301, 1262, 422, 85)
-            todos["gbav-\(tema)"] = alto(301, 1262, 422, 85)
-        }
-        // Debajo de los botones: en su sitio de siempre hay un logo o un personaje
-        for tema in ["alpha", "mario2"] {
-            for familia in ["3dsv", "3dsvga", "3dsvgb", "3dsv1"] { todos["\(familia)-\(tema)"] = alto(428, 1352, 420, 85) }
-        }
-        // También debajo de los botones: encima está el centro de la bola
-        for familia in ["ndsvga", "ndsvgb"] { todos["\(familia)-pokeball"] = alto(301, 1395, 422, 85) }
-        // Encima de las pantallas: debajo hay un personaje
-        for tema in ["aldea", "aura", "espectro", "rubi", "dialga", "palkia", "zelda", "primavera", "angelrosa", "stitch", "inazuma"] { todos["ndsh-\(tema)"] = ancho(540, 195, 456, 105) }
-        return todos
     }()
 
     /// Carcasas hechas para un modo de pantallas: dónde dejan sitio para los botones pequeños (fracciones del dibujo).
@@ -320,6 +462,8 @@ enum Carcasas {
             let pieces: [String: [CGFloat]]?
             let frames: [[CGFloat]]?
             let edges: [[CGFloat]]?
+            let tag: [CGFloat]?
+            let solid: [[CGFloat]]?
         }
         let themes: [Tema]
         let cases: [Caso]
@@ -342,7 +486,14 @@ enum Carcasas {
         return (try? JSONDecoder().decode([String: [CGFloat]].self, from: datos)) ?? [:]
     }
 
-    static let dibujos: [DibujoCarcasa] = (indice?.cases ?? []).compactMap { c in
+    static let dibujos: [DibujoCarcasa] = originales.map { $0.ajustado() }
+
+    /// Los de la 3DS para cuando se cambian sus pantallas de sitio
+    private static let cambiados = Dictionary(originales.filter { $0.familia.hasPrefix("3ds") }.map { ($0.archivo, $0.ajustado(cambiadas: true)) },
+                                              uniquingKeysWith: { a, _ in a })
+
+    /// Como están dibujadas
+    private static let originales: [DibujoCarcasa] = (indice?.cases ?? []).compactMap { c in
         guard c.family.hasPrefix("3ds") || c.family.hasPrefix("nds") || c.family.hasPrefix("gb") || c.family.hasPrefix("psp") else { return nil }
         let huecos = c.holes.filter { $0.count == 4 }.map { CGRect(x: $0[0], y: $0[1], width: $0[2] - $0[0], height: $0[3] - $0[1]) }
         var teclas: [TeclaCarcasa: SitioTecla] = [:]
@@ -364,25 +515,30 @@ enum Carcasas {
         if let v = cruces["\(c.family)-\(c.theme)"], v.count == 4 { cruz = CruzCarcasa(x: v[0], y: v[1], largo: v[2], ancho: v[3]) }
         var tapa = teclas[.STICK].map { CruzCarcasa(x: $0.x, y: $0.y, largo: $0.rx, ancho: $0.rx, redonda: true) }
         if let v = tapas["\(c.family)-\(c.theme)"], v.count == 3 { tapa = CruzCarcasa(x: v[0], y: v[1], largo: v[2], ancho: v[2], redonda: true) }
+        let nombre = c.tag.flatMap { $0.count == 4 ? SitioTecla(x: $0[0], y: $0[1], rx: $0[2], ry: $0[3]).rect : nil }
+        let fijos = (c.solid ?? []).filter { $0.count == 4 }.map { CGRect(x: $0[0], y: $0[1], width: $0[2] - $0[0], height: $0[3] - $0[1]) }
         return DibujoCarcasa(familia: c.family, tema: c.theme, ancho: c.w, alto: c.h, huecos: huecos, teclas: teclas,
-                             cuerpo: cuerpo, piezas: piezas, marcos: (c.frames ?? []).compactMap(pieza), bordes: bordes, cruz: cruz, tapa: tapa)
+                             cuerpo: cuerpo, piezas: piezas, marcos: (c.frames ?? []).compactMap(pieza), bordes: bordes, cruz: cruz, tapa: tapa,
+                             nombre: nombre, fijos: fijos)
     }
+    private static let estirados = Dictionary((dibujos + cambiados.values).filter { !$0.franjas.isEmpty }.map { ($0.clave, $0) }, uniquingKeysWith: { a, _ in a })
+
+    /// La imagen de un dibujo, o de su borde, con las pantallas en su sitio. La básica no: se estira después de pintarla.
+    static func estirar(_ imagen: UIImage, _ clave: String, carpeta: String) -> UIImage {
+        guard seEstira(carpeta), let dibujo = estirados[clave], !dibujo.esBasica else { return imagen }
+        return dibujo.estirar(imagen)
+    }
+
+    /// Lo que va encima del dibujo se estira como él. Las piezas se usan siempre como están dibujadas
+    static func seEstira(_ carpeta: String) -> Bool { ["Carcasas", "Carcasas/fondo", "Carcasas/borde"].contains(carpeta) }
 
     static let temas: [TemaCarcasa] = (indice?.themes ?? []).map { TemaCarcasa(id: $0.id, es: $0.es, en: $0.en) }
 
     /// Los estilos que se ofrecen. Los demás no van en la app: están guardados en emesoto, en arte/carcasas-guardadas.
-    static let ofrecidos: Set<String> = Set(["clasica", "abismo", "cosmos", "neon", "ola", "cristal", "lima", "sakura"]).union(soloGameBoy).union(soloDS).union(soloPSP)
-
-    /// Solo para la Game Boy y la GBA.
-    static let soloGameBoy: Set<String> = ["plata", "fuego", "hoja", "azul", "amarilla", "glaciar", "pikachu", "blastoise", "gengar", "mewtwo", "mew2", "charizard", "charmander", "squirtle", "blastoise2", "bulbasaur", "venusaur"]
-
-    /// Solo para la DS y la 3DS, o para una de las dos: cada consola ofrece los que tienen dibujo suyo
-    static let soloDS: Set<String> = ["aldea", "aura", "espectro", "rubi", "dialga", "palkia", "zelda", "primavera", "angelrosa", "stitch", "inazuma", "alpha", "mario2", "pokeball"]
-
-    static let soloPSP: Set<String> = ["dragonball"]
+    static let ofrecidos: Set<String> = ["clasica", "abismo", "cosmos", "neon", "ola", "cristal", "lima", "sakura"]
 
     /// Dibujados con un borde con brillo alrededor. Se les quita con Carcasas/borde, porque la app lo pone en el filo del móvil (BordeCarcasa)
-    static let conBorde: Set<String> = ["aldea", "aura", "espectro", "rubi", "dialga", "palkia", "zelda", "primavera", "angelrosa", "stitch", "mewtwo", "mew2", "charizard", "charmander", "squirtle", "blastoise2", "bulbasaur", "venusaur"]
+    static let conBorde: Set<String> = []
 
     /// Si esa consola tiene dibujos de un estilo. Algunos son solo de alguna consola.
     static func hay(_ tema: String, consola: Consola) -> Bool {
@@ -396,10 +552,17 @@ enum Carcasas {
         return temas.filter { ofrecidos.contains($0.id) && con.contains($0.id) }
     }
 
+    /// El dibujo de una `clave`
+    static func deClave(_ clave: String) -> DibujoCarcasa? {
+        dibujos.first { $0.clave == clave } ?? cambiados.values.first { $0.clave == clave }
+    }
+
     /// La carcasa de ese modo, si la hay.
-    static func dibujo(tema: String, tumbado: Bool, modo: ModoPantallas, consola: Consola = .tres) -> DibujoCarcasa? {
+    /// - cambiadas: si las pantallas están cambiadas de sitio
+    static func dibujo(tema: String, tumbado: Bool, modo: ModoPantallas, consola: Consola = .tres, cambiadas: Bool = false) -> DibujoCarcasa? {
         let familia = consola.familia(tumbado: tumbado, modo: modo)
         guard libres[familia] != nil else { return nil }
+        if cambiadas, let suyo = cambiados["\(familia)-\(tema)"] { return suyo }
         if let suyo = dibujos.first(where: { $0.familia == familia && $0.tema == tema }) { return suyo }
         // Los estilos de Game Boy y GBA que aún no se ofrecen solo tienen un dibujo para las dos, que se parte
         return consola == .gba || consola == .gb ? dibujos.first(where: { $0.familia == "gb" && $0.tema == tema }) : nil
@@ -427,16 +590,22 @@ struct PlanCarcasa: Equatable {
     var lienzos: [TeclaCarcasa: CGRect] = [:]
     /// Se ha movido algo a mano: encima del dibujo va lo que hay detrás de sus piezas (Carcasas/fondo), y las piezas aparte
     var movida = false
+    /// Solo se han ajustado los marcos a la forma de las pantallas: a mano no se ha movido nada
+    var ajustada = false
     /// Las pantallas antes de moverlas, si se ha movido alguna. Sus marcos van con ellas
     var pantallasDelDibujo: [CGRect]?
+    /// Se ha encogido para apartarlo de la cámara: su fondo se estira hasta los filos, también en la básica
+    var estirada = false
+    /// Los botones que la persona no quiere ver
+    var ocultas: Set<TeclaCarcasa> = []
 
-    /// El borde va en los dibujos que llenan la vista, no en los partidos.
-    var conBorde: Bool { !enMitades && piezas.count < 2 }
+    /// El borde puede ir en los dibujos que llenan la vista, no en los partidos.
+    var llenaLaVista: Bool { !enMitades && piezas.count < 2 }
 
     /// Hasta dónde se estira el fondo, si el dibujo no llega a todos los filos de la vista.
     func sitioFondo(_ tamano: CGSize) -> CGRect? {
         let vista = CGRect(origin: .zero, size: tamano)
-        return conBorde && !imagen.insetBy(dx: -0.5, dy: -0.5).contains(vista) ? imagen.union(vista) : nil
+        return llenaLaVista && !imagen.insetBy(dx: -0.5, dy: -0.5).contains(vista) ? imagen.union(vista) : nil
     }
 
     /// Dónde cae en la vista un trozo del dibujo.
@@ -506,6 +675,8 @@ struct PlanCarcasa: Equatable {
         }
         imagen = CGRect(x: dx, y: dy, width: dibujo.ancho * escala, height: dibujo.alto * escala)
 
+        /// Los huecos enteros, en el orden de las pantallas
+        let cajas: [CGRect]
         if let partida = Carcasas.partidas[dibujo.familia] {
             let (grande, pequena, contorno) = partida
             let hueco = dibujo.huecos.max { $0.width * $0.height < $1.width * $1.height } ?? contorno
@@ -517,7 +688,9 @@ struct PlanCarcasa: Equatable {
             }
             let a = llevar(grande)
             let b = llevar(pequena)
-            colocacion = Pantallas3DS.colocarEn(a, b, cambiadas: cambiadas)
+            cajas = [a, b]
+            let (sitioA, sitioB) = cambiadas ? Pantallas3DS.alReves(a, b) : (a, b)
+            colocacion = Pantallas3DS.colocarEn(sitioA, sitioB, cambiadas: cambiadas)
         } else {
             // Cada pantalla llena su hueco (DS). Cuál es el de la pantalla de arriba depende del modo
             var huecos = dibujo.huecos.map(aVista)
@@ -528,16 +701,25 @@ struct PlanCarcasa: Equatable {
             default: huecos.sort { vertical ? $0.minY < $1.minY : $0.minX < $1.minX }
             }
             if huecos.count >= 2 {
-                colocacion = Pantallas3DS.colocarEn(huecos[0].insetBy(dx: 3, dy: 3), huecos[1].insetBy(dx: 3, dy: 3),
-                                                    cambiadas: cambiadas, forma: forma)
+                cajas = [huecos[0].insetBy(dx: 3, dy: 3), huecos[1].insetBy(dx: 3, dy: 3)]
+                let (sitioA, sitioB) = cambiadas ? Pantallas3DS.alReves(cajas[0], cajas[1]) : (cajas[0], cajas[1])
+                colocacion = Pantallas3DS.colocarEn(sitioA, sitioB, cambiadas: cambiadas, forma: forma)
             } else {
                 let hueco = (huecos.first ?? CGRect(origin: .zero, size: vista)).insetBy(dx: 3, dy: 3)
+                cajas = [hueco]
                 let prop = cambiadas ? forma.proporcionAbajo : forma.proporcionArriba
                 colocacion = Pantallas3DS.colocar(en: Pantallas3DS.encajar(hueco, prop), tumbado: true, modo: .soloUna,
                                                   cambiadas: cambiadas, forma: forma)
             }
         }
         cristales = colocacion.trozos.map(\.destino)
+        // Si un hueco no tiene la forma de su pantalla, el marco toma la de ella: así no queda nada negro alrededor del juego
+        if cajas.count == cristales.count, zip(cajas, cristales).contains(where: { abs($0.width - $1.width) >= 3 || abs($0.height - $1.height) >= 3 }) {
+            pantallasDelDibujo = cajas
+            movida = true
+            ajustada = true
+            vidrios = cristales.map { $0.insetBy(dx: -5, dy: -5) }
+        }
         teclas = dibujo.teclas.mapValues { s in
             SitioTecla(x: dx + s.x * escala, y: dy + s.y * escala, rx: s.rx * escala, ry: s.ry * escala)
         }
@@ -696,6 +878,105 @@ struct PlanCarcasa: Equatable {
         // Debajo del juego: velocidad y menú
         libre = CGRect(x: borde.midX - 64, y: borde.maxY + (suelo - borde.maxY - alto) / 2, width: 128, height: alto)
     }
+
+    /// En vertical, saca los botones de la franja de abajo, donde iOS toma cualquier toque por el gesto de cerrar la app.
+    /// Los que quedan justo encima suben lo que haga falta para no juntarse. Se dibujan aparte, como los que se mueven a mano.
+    mutating func subirBotones(vista: CGSize, seguro: EdgeInsets) {
+        guard vista.height > vista.width, seguro.bottom > 0 else { return }
+        let suelo = vista.height - seguro.bottom
+        // X, Y, A y B suben juntos, para que no pierdan su forma, y los de la fila de abajo también
+        var caras = teclas.keys.filter(\.esCara)
+        // Y la cruceta con ellos, si está a su altura
+        if let cruz = teclas[.DPAD], !caras.isEmpty,
+           abs(caras.compactMap { teclas[$0]?.y }.reduce(0, +) / CGFloat(caras.count) - cruz.y) < 6 { caras.append(.DPAD) }
+        let pastillas = teclas.keys.filter { $0 == .SELECT || $0 == .HOME || $0 == .START }
+        let enFila = Set(pastillas.compactMap { teclas[$0]?.y.rounded() }).count == 1
+        var grupos: [[TeclaCarcasa]] = [caras] + (enFila ? [pastillas] : pastillas.map { [$0] })
+        grupos += teclas.keys.filter { !caras.contains($0) && !pastillas.contains($0) }.map { [$0] }
+        grupos = grupos.filter { !$0.isEmpty }
+
+        let antes = teclas
+        var subidas = [CGFloat](repeating: 0, count: grupos.count)
+        func bajo(_ g: [TeclaCarcasa]) -> CGFloat { g.compactMap { antes[$0]?.rect.maxY }.max() ?? 0 }
+        let orden = grupos.indices.sorted { bajo(grupos[$0]) > bajo(grupos[$1]) }
+        for i in orden { subidas[i] = max(0, bajo(grupos[i]) - suelo) }
+        guard subidas.contains(where: { $0 > 0 }) else { return }
+        for (n, i) in orden.enumerated() where subidas[i] > 0 {
+            for j in orden.dropFirst(n + 1) {
+                for t in grupos[i] {
+                    for u in grupos[j] {
+                        guard let abajo = antes[t]?.rect, let arriba = antes[u]?.rect, arriba.midY < abajo.midY,
+                              arriba.minX < abajo.maxX, arriba.maxX > abajo.minX else { continue }
+                        let hueco = abajo.minY - arriba.maxY
+                        subidas[j] = max(subidas[j], subidas[i] - hueco + min(hueco, Self.entreBotones))
+                    }
+                }
+            }
+        }
+        for (i, grupo) in grupos.enumerated() where subidas[i] > 0 {
+            for t in grupo {
+                guard let s = antes[t] else { continue }
+                teclas[t] = SitioTecla(x: s.x, y: s.y - subidas[i], rx: s.rx, ry: s.ry)
+                lienzos[t] = (lienzos[t] ?? imagen).offsetBy(dx: 0, dy: -subidas[i])
+            }
+        }
+        movida = true
+        ajustada = false
+    }
+
+    /// Con el móvil tumbado, encoge todo hacia el filo contrario a la cámara, lo justo para que no tape botones ni pantallas.
+    mutating func apartarDeCamara(vista: CGSize, seguro: EdgeInsets, consola: Consola) {
+        let camaras = NombreCarcasa.camaras(vista, seguro).map { $0.insetBy(dx: -Self.juntoACamara, dy: -Self.juntoACamara) }
+        guard vista.width > vista.height, let primera = camaras.first else { return }
+        // Sin saber en qué lado está, hacia el centro
+        let filo: CGFloat = camaras.count > 1 ? vista.width / 2 : (primera.midX < vista.width / 2 ? vista.width : 0)
+        let ancla = CGPoint(x: filo, y: vista.height / 2)
+        var k: CGFloat = 1
+        while k >= Self.masEncogido {
+            let plan = k == 1 ? self : encogido(k, hacia: ancla)
+            var todo = plan.teclas.values.map(\.rect)
+            todo += MandosCarcasa.extras(plan.teclas, consola: consola).values
+            todo += BotonPequeno.sitios(consola, en: plan.libre).values
+            todo += plan.cristales
+            if !todo.contains(where: { r in camaras.contains { $0.intersects(r) } }) {
+                if k < 1 { self = plan }
+                return
+            }
+            k -= 0.0025
+        }
+    }
+
+    /// Lo que queda por lo menos entre la cámara y lo demás
+    private static let juntoACamara: CGFloat = 1
+    private static let masEncogido: CGFloat = 0.85
+
+    private func encogido(_ k: CGFloat, hacia p: CGPoint) -> PlanCarcasa {
+        func mover(_ r: CGRect) -> CGRect {
+            CGRect(x: p.x + (r.minX - p.x) * k, y: p.y + (r.minY - p.y) * k, width: r.width * k, height: r.height * k)
+        }
+        var plan = self
+        plan.imagen = mover(imagen)
+        for i in colocacion.trozos.indices { plan.colocacion.trozos[i].destino = mover(colocacion.trozos[i].destino) }
+        plan.colocacion.tactil = colocacion.tactil.map(mover)
+        plan.cristales = cristales.map(mover)
+        plan.vidrios = vidrios.map(mover)
+        plan.pantallasDelDibujo = pantallasDelDibujo?.map(mover)
+        for i in piezas.indices { plan.piezas[i].destino = mover(piezas[i].destino) }
+        plan.escalaMaterial = escalaMaterial * k
+        plan.libre = mover(libre)
+        plan.lienzos = lienzos.mapValues(mover)
+        plan.teclas = teclas.mapValues { s in
+            SitioTecla(x: p.x + (s.x - p.x) * k, y: p.y + (s.y - p.y) * k, rx: s.rx * k, ry: s.ry * k)
+        }
+        // Los botones y los marcos se dibujan aparte del fondo estirado
+        plan.movida = true
+        plan.ajustada = false
+        plan.estirada = true
+        return plan
+    }
+
+    /// Lo que queda por lo menos entre dos botones al subirlos
+    private static let entreBotones: CGFloat = 8
 
     /// Entre dos topes; si se cruzan (por el redondeo o por falta de sitio), en medio de los dos.
     private static func entre(_ v: CGFloat, _ minimo: CGFloat, _ maximo: CGFloat) -> CGFloat {

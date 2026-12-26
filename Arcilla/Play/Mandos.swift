@@ -21,23 +21,103 @@ enum PiezaMando: String, CaseIterable {
 
     /// Las que cambian de lado con «Cambiar de lado»
     var cambiaDeLado: Bool { [.palanca, .cruceta, .diamante, .cstick].contains(self) }
+
+    /// Los botones de las que llevan varios. Se mueven juntos, pero cada uno se puede ocultar
+    func partes(_ consola: Consola, conZ: Bool) -> [(boton: EmuBoton, nombre: String)] {
+        var todas: [(boton: EmuBoton, nombre: String)] = []
+        func anadir(_ boton: EmuBoton, _ nombre: String) { todas.append((boton: boton, nombre: nombre)) }
+        let formas = consola.conSimbolos
+        switch self {
+        case .gatilloL:
+            if conZ { anadir(.zl, "ZL") }
+            anadir(.l, "L")
+        case .gatilloR:
+            anadir(.r, "R")
+            if conZ { anadir(.zr, "ZR") }
+        case .diamante:
+            // La GBA y la Game Boy solo tienen A y B
+            if !consola.unica || formas {
+                anadir(.x, formas ? "△" : "X")
+                anadir(.y, formas ? "□" : "Y")
+            }
+            anadir(.a, formas ? "○" : "A")
+            anadir(.b, formas ? "✕" : "B")
+        case .sistema:
+            anadir(.select, "SELECT")
+            if consola.conHome { anadir(.home, "HOME") }
+            anadir(.start, "START")
+        case .palanca, .cruceta, .cstick: break
+        }
+        return todas
+    }
 }
 
-/// Cuánto se ha movido y agrandado una pieza: el movimiento en fracción de la zona de botones.
+/// Dónde se ha dejado una pieza y cuánto se ha agrandado. Vale para todas las carcasas de la consola.
 struct AjusteMando: Codable, Equatable {
+    /// Su centro, en fracción de la vista: así queda en el mismo sitio aunque se cambie de carcasa. nil: sin mover
+    var x: Double?
+    var y: Double?
+    /// Su ancho, en fracción del de la vista, porque cada carcasa los dibuja de un tamaño. nil: el del dibujo por `escala`
+    var ancho: Double?
+    /// Lo de las versiones anteriores: cuánto se movió desde su sitio en el dibujo, en fracción de la zona de botones
     var dx: Double = 0
     var dy: Double = 0
     var escala: Double = 1
-    /// Solo en los botones que pinta la app: su color, su estilo (EstiloArte) y si no se ve. nil: como los demás
+    /// Solo en los botones que pinta la app: su color y su estilo (EstiloArte). nil: como los demás
     var color: UInt32?
     var estilo: String?
+    /// No se ve ni se puede pulsar al jugar. Al colocar se ve difuminado
     var oculto: Bool?
+    /// En las piezas de varios botones, los que no se ven (EmuBoton)
+    var partesOcultas: [Int]?
 
     var estaOculto: Bool { oculto == true }
     var aspecto: AspectoPieza { AspectoPieza(color: color, estilo: estilo.flatMap(EstiloArte.init(rawValue:))) }
 
     /// De vuelta a su sitio y a su tamaño, pero con su color y su forma
-    var enSuSitio: AjusteMando { AjusteMando(color: color, estilo: estilo, oculto: oculto) }
+    var enSuSitio: AjusteMando { AjusteMando(color: color, estilo: estilo, oculto: oculto, partesOcultas: partesOcultas) }
+
+    /// Como al principio, pero los ocultos siguen ocultos
+    var soloOculto: AjusteMando { AjusteMando(oculto: oculto, partesOcultas: partesOcultas) }
+
+    /// Cuánto se ve un botón oculto al colocarlo
+    static let difuminado = 0.25
+}
+
+/// Los botones ocultos de una pieza que lleva varios.
+struct PartesOcultas: Equatable {
+    var botones: Set<Int> = []
+    /// Al colocar se ven difuminados
+    var seVen = false
+}
+
+private struct ClavePartesOcultas: EnvironmentKey {
+    static let defaultValue = PartesOcultas()
+}
+
+extension EnvironmentValues {
+    var partesOcultas: PartesOcultas {
+        get { self[ClavePartesOcultas.self] }
+        set { self[ClavePartesOcultas.self] = newValue }
+    }
+}
+
+private struct ParteDePieza: ViewModifier {
+    let boton: EmuBoton
+    @Environment(\.partesOcultas) private var ocultas
+
+    func body(content: Content) -> some View {
+        let oculta = ocultas.botones.contains(boton.rawValue)
+        content
+            .opacity(oculta ? (ocultas.seVen ? AjusteMando.difuminado : 0) : 1)
+            .allowsHitTesting(!oculta)
+            .accessibilityHidden(oculta && !ocultas.seVen)
+    }
+}
+
+private extension View {
+    /// Uno de los botones de una pieza que lleva varios: guarda su hueco aunque esté oculto
+    func parte(_ boton: EmuBoton) -> some View { modifier(ParteDePieza(boton: boton)) }
 }
 
 /// El color y el estilo elegidos para un botón suelto. nil: los de la consola
@@ -96,6 +176,7 @@ struct Mandos: View {
     var ocultos: Set<BotonesSinUsar.Boton> = []
     /// Mientras se colocan, los quitados se ven medio transparentes para poder volver a ponerlos
     var colocando = false
+    var seguro = EdgeInsets()
 
     /// Dónde va cada pieza: donde iría sin tocarla y donde está.
     func marcos(en vista: CGSize) -> [PiezaMando: (base: CGRect, ahora: CGRect)] {
@@ -106,7 +187,7 @@ struct Mandos: View {
             if cambiado && par.key.cambiaDeLado { r.origin.x = zona.midX * 2 - r.midX - r.width / 2 }
             r = r.insetBy(dx: r.width * (1 - tamano) / 2, dy: r.height * (1 - tamano) / 2)
             let a = ajustes[ClaveAjuste.pieza(par.key, consola, modo)] ?? AjusteMando()
-            todo[par.key] = (r, a.aplicar(r, unidad: zona.size, limites: limites))
+            todo[par.key] = (r, AjusteMando.aLaVista(a.aplicar(r, unidad: zona.size, limites: limites), vista: vista, seguro: seguro))
         }
     }
 
@@ -119,7 +200,8 @@ struct Mandos: View {
                     if let r = sitios[p]?.ahora, colocando || !a.estaOculto {
                         vista(p)
                             .environment(\.aspectoPieza, a.aspecto)
-                            .opacity(a.estaOculto ? 0.25 : 1)
+                            .environment(\.partesOcultas, PartesOcultas(botones: Set(a.partesOcultas ?? []), seVen: colocando))
+                            .opacity(a.estaOculto ? AjusteMando.difuminado : 1)
                             .frame(width: r.width, height: r.height)
                             .offset(x: r.minX, y: r.minY)
                     }
@@ -248,20 +330,18 @@ struct MandosCarcasa: View {
     var extras: [ExtraCarcasa: CGRect] = [:]
     var consola: Consola = .tres
     var ocultos: Set<BotonesSinUsar.Boton> = []
-    /// La imagen trae solo los botones, sin plástico alrededor: no hace falta recortarlos con su forma
-    var soloBotones = false
     /// De quién es la imagen, para saber dónde tiene la cruz
     var dibujo: DibujoCarcasa?
-    /// Con `soloBotones`, la carcasa con su plástico
+    /// Si la imagen trae solo los botones, la carcasa con su plástico
     var carcasaEntera: UIImage?
     var modo: ModoPantallas = .iguales
     var ajustes: [String: AjusteMando] = [:]
     var colocando = false
     var alMenu: (() -> Void)?
 
-    private func recorte(_ t: TeclaCarcasa, _ s: SitioTecla, marco: CGRect, redondo: Bool) -> RecorteCarcasa? {
+    private func recorte(_ t: TeclaCarcasa, _ s: SitioTecla, marco: CGRect) -> RecorteCarcasa? {
         guard let imagen else { return nil }
-        return RecorteCarcasa(imagen: imagen, lienzo: lienzos[t] ?? lienzo, pieza: s.rect, marco: marco, redondo: redondo, entero: soloBotones)
+        return RecorteCarcasa(imagen: imagen, lienzo: lienzos[t] ?? lienzo, pieza: s.rect, marco: marco)
     }
 
     /// La cruz de la cruceta, o la tapa de la palanca, donde está ahora. `marco`: la zona de toque.
@@ -290,7 +370,7 @@ struct MandosCarcasa: View {
                     let marco = CGRect(x: s.x - s.rx - margen, y: s.y - s.ry - margen, width: (s.rx + margen) * 2, height: (s.ry + margen) * 2)
                     BotonTactil(texto: "", boton: par.1.rawValue,
                                 forma: redondo ? AnyShape(Circle()) : AnyShape(Capsule()), invisible: true,
-                                recorte: recorte(par.0, s, marco: marco, redondo: redondo),
+                                recorte: recorte(par.0, s, marco: marco),
                                 alTocar: par.0 == consola.teclaMenu ? alMenu : nil, soloTocar: par.0 == .HOME)
                         .posicion(x: marco.minX, y: marco.minY, ancho: marco.width, alto: marco.height)
                 }
@@ -312,7 +392,7 @@ struct MandosCarcasa: View {
                 if let r = extras[e], colocando || !a.estaOculto {
                     extra(e)
                         .environment(\.aspectoPieza, a.aspecto)
-                        .opacity(a.estaOculto ? 0.25 : 1)
+                        .opacity(a.estaOculto ? AjusteMando.difuminado : 1)
                         .posicion(x: r.minX, y: r.minY, ancho: r.width, alto: r.height)
                 }
             }
@@ -493,7 +573,7 @@ struct BotonTactil: View {
         ZStack {
             if invisible {
                 forma.fill(Color.black.opacity(recorte == nil && pulsado ? 0.28 : 0.001))
-                if let recorte { PiezaRecortada(r: recorte, pulsado: pulsado) }
+                if let recorte { BotonHundido(r: recorte, pulsado: pulsado) }
             } else if let dibujado {
                 DibujoBotonCarcasa(imagen: dibujado, largo: true, pulsado: pulsado)
             } else {
@@ -560,20 +640,20 @@ struct Diamante: View {
             let d = g.size.width / 3
             if soloAB {
                 ZStack(alignment: .topLeading) {
-                    BotonTactil(texto: "B", boton: EmuBoton.b.rawValue, tinte: 0xECA63A)
+                    BotonTactil(texto: "B", boton: EmuBoton.b.rawValue, tinte: 0xECA63A).parte(.b)
                         .frame(width: d * 1.3, height: d * 1.3).offset(x: 0, y: d * 1.5)
-                    BotonTactil(texto: "A", boton: EmuBoton.a.rawValue, tinte: 0xEA7468)
+                    BotonTactil(texto: "A", boton: EmuBoton.a.rawValue, tinte: 0xEA7468).parte(.a)
                         .frame(width: d * 1.3, height: d * 1.3).offset(x: d * 1.6, y: d * 0.4)
                 }
             } else {
             ZStack(alignment: .topLeading) {
-                BotonTactil(texto: simbolos ? "△" : "X", boton: EmuBoton.x.rawValue, tinte: simbolos ? 0x3FA88A : 0x5AA7E0)
+                BotonTactil(texto: simbolos ? "△" : "X", boton: EmuBoton.x.rawValue, tinte: simbolos ? 0x3FA88A : 0x5AA7E0).parte(.x)
                     .frame(width: d, height: d).offset(x: d, y: 0)
-                BotonTactil(texto: simbolos ? "□" : "Y", boton: EmuBoton.y.rawValue, tinte: simbolos ? 0xD87FB4 : 0x85B650)
+                BotonTactil(texto: simbolos ? "□" : "Y", boton: EmuBoton.y.rawValue, tinte: simbolos ? 0xD87FB4 : 0x85B650).parte(.y)
                     .frame(width: d, height: d).offset(x: 0, y: d)
-                BotonTactil(texto: simbolos ? "○" : "A", boton: EmuBoton.a.rawValue, tinte: 0xEA7468)
+                BotonTactil(texto: simbolos ? "○" : "A", boton: EmuBoton.a.rawValue, tinte: 0xEA7468).parte(.a)
                     .frame(width: d, height: d).offset(x: 2 * d, y: d)
-                BotonTactil(texto: simbolos ? "✕" : "B", boton: EmuBoton.b.rawValue, tinte: simbolos ? 0x6C8FE0 : 0xECA63A)
+                BotonTactil(texto: simbolos ? "✕" : "B", boton: EmuBoton.b.rawValue, tinte: simbolos ? 0x6C8FE0 : 0xECA63A).parte(.b)
                     .frame(width: d, height: d).offset(x: d, y: 2 * d)
             }
             }
@@ -590,11 +670,11 @@ struct Gatillos: View {
     var body: some View {
         HStack(spacing: 8) {
             if izquierda {
-                if conZ { BotonTactil(texto: "ZL", boton: EmuBoton.zl.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder") }
-                BotonTactil(texto: "L", boton: EmuBoton.l.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder")
+                if conZ { BotonTactil(texto: "ZL", boton: EmuBoton.zl.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder").parte(.zl) }
+                BotonTactil(texto: "L", boton: EmuBoton.l.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder").parte(.l)
             } else {
-                BotonTactil(texto: "R", boton: EmuBoton.r.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder")
-                if conZ { BotonTactil(texto: "ZR", boton: EmuBoton.zr.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder") }
+                BotonTactil(texto: "R", boton: EmuBoton.r.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder").parte(.r)
+                if conZ { BotonTactil(texto: "ZR", boton: EmuBoton.zr.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder").parte(.zr) }
             }
         }
     }
@@ -609,13 +689,13 @@ struct Sistema: View {
     var body: some View {
         // Solo hay HOME en la 3DS y la PSP. En las demás, START abre el menú con un toque
         let botones = Group {
-            BotonTactil(texto: "SELECT", boton: EmuBoton.select.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder")
+            BotonTactil(texto: "SELECT", boton: EmuBoton.select.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder").parte(.select)
             if consola.conHome {
                 BotonTactil(texto: "HOME", boton: EmuBoton.home.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder", alTocar: alMenu,
-                            soloTocar: true)
+                            soloTocar: true).parte(.home)
             }
             BotonTactil(texto: "START", boton: EmuBoton.start.rawValue, forma: AnyShape(Capsule()), pieza: "shoulder",
-                        alTocar: consola.conHome ? nil : alMenu)
+                        alTocar: consola.conHome ? nil : alMenu).parte(.start)
         }
         if vertical {
             VStack(spacing: 6) { botones }
@@ -786,39 +866,50 @@ struct RecorteCarcasa {
     let pieza: CGRect
     /// La zona de toque donde se pinta
     let marco: CGRect
-    let redondo: Bool
-    /// Alrededor del botón no hay nada dibujado, así que se pinta con todo su borde
-    var entero = false
 }
 
-/// El botón recortado: al pulsarlo se hunde (más pequeño, más oscuro y con su hueco debajo).
-struct PiezaRecortada: View {
+/// El botón hundido: es el mismo que está pintado, un poco más pequeño, y alrededor se ve su hueco.
+/// En Android es CasePainter.drawPressed: los números tienen que ser los mismos en las dos.
+struct BotonHundido: View {
     let r: RecorteCarcasa
     let pulsado: Bool
 
     var body: some View {
-        let forma = r.redondo ? AnyShape(Circle()) : AnyShape(Capsule())
-        let corte = r.entero ? AnyShape(Rectangle().inset(by: -4)) : forma
-        let x = r.pieza.minX - r.marco.minX
-        let y = r.pieza.minY - r.marco.minY
-        ZStack(alignment: .topLeading) {
-            // El hueco que deja el botón al hundirse
-            forma.fill(Color.black.opacity(pulsado ? 0.5 : 0))
-                .frame(width: r.pieza.width, height: r.pieza.height)
-                .offset(x: x, y: y)
-            Image(uiImage: r.imagen)
-                .resizable()
+        let ancho = r.pieza.width
+        let alto = r.pieza.height
+        let radio: CGFloat = min(ancho, alto) / 2
+        // El mismo hueco a los lados que en las puntas
+        let hondo: CGFloat = radio * 0.045
+        ZStack {
+            dibujo.colorMultiply(Color(white: 0.25)).clipShape(Capsule()).opacity(0.9)
+            dibujo.colorMultiply(Color(white: 0.93)).clipShape(Capsule().inset(by: radio * 0.02))
+                // El borde de la carcasa le hace sombra
+                .overlay { if let sombra { Image(uiImage: sombra).resizable().opacity(0.42).clipShape(Capsule().inset(by: radio * 0.02)) } }
+                .scaleEffect(x: 1 - hondo * 2 / max(ancho, 1), y: 1 - hondo * 2 / max(alto, 1))
+                .offset(y: radio * 0.012)
+        }
+        .frame(width: ancho, height: alto)
+        .offset(x: r.pieza.minX - r.marco.minX, y: r.pieza.minY - r.marco.minY)
+        .frame(width: r.marco.width, height: r.marco.height, alignment: .topLeading)
+        .opacity(pulsado ? 1 : 0)
+        .allowsHitTesting(false)
+        .animation(.easeOut(duration: 0.05), value: pulsado)
+    }
+
+    private var dibujo: some View {
+        Color.clear.overlay(alignment: .topLeading) {
+            Image(uiImage: r.imagen).resizable()
                 .frame(width: r.lienzo.width, height: r.lienzo.height)
                 .offset(x: r.lienzo.minX - r.pieza.minX, y: r.lienzo.minY - r.pieza.minY)
-                .frame(width: r.pieza.width, height: r.pieza.height, alignment: .topLeading)
-                .clipShape(corte)
-                .scaleEffect(pulsado ? 0.9 : 1)
-                .brightness(pulsado ? -0.1 : 0)
-                .offset(x: x, y: y + (pulsado ? 2 : 0))
-                .opacity(pulsado ? 1 : 0)
         }
-        .frame(width: r.marco.width, height: r.marco.height, alignment: .topLeading)
-        .allowsHitTesting(false)
-        .animation(.easeOut(duration: 0.07), value: pulsado)
+    }
+
+    private var sombra: UIImage? {
+        let proporcion = Float(max(1, r.pieza.width / max(r.pieza.height, 1)))
+        // En partes del lado corto, que es redondo
+        let recto: Float = proporcion - 1
+        return SombraSuave.de("boton|\(Int(proporcion * 50))", alcance: proporcion, desde: -0.28, hasta: 0.02, proporcion: proporcion) { x, y in
+            hypot(max(abs(x) - recto, 0), y - 0.05) - 1
+        }
     }
 }

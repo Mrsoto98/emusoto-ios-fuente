@@ -11,12 +11,13 @@ enum NombresJuego {
 
     /// Los juegos gritan los nombres de las cosas, y lo escrito en mayúsculas se traduce mal
     static func paraTraducir(_ texto: String) -> String {
-        var t = texto
-        for (hueco, nombre) in suplentes { t = t.replacingOccurrences(of: String(hueco), with: nombre) }
+        let t = conSuplentes(texto)
         let letras = t.filter(\.isLetter)
         if Float(letras.filter(\.isUppercase).count) > Float(letras.count) * 0.8 { return inicial(t.lowercased()) }
         return mayusculas.cambiar(t) { intocables.contains($0) ? $0 : String($0.prefix(1)) + $0.dropFirst().lowercased() }
     }
+
+    static func conSuplentes(_ texto: String) -> String { suplentes.reduce(texto) { $0.replacingOccurrences(of: String($1.0), with: $1.1) } }
 
     private static func inicial(_ t: String) -> String { t.prefix(1).uppercased() + t.dropFirst() }
 
@@ -47,6 +48,10 @@ enum NombresJuego {
 
     /// Mira en la pantalla qué ha escrito el juego en cada hueco del texto
     static func leer(_ original: String, _ pantalla: String) -> [Character: String] {
+        // En japonés, los espacios del juego no se leen en la imagen
+        if Japones.esta(en: original), original.contains(" ") || pantalla.contains(" ") {
+            return leer(original.filter { !$0.isWhitespace }, pantalla.filter { !$0.isWhitespace })
+        }
         var hallados: [Character: String] = [:]
         let letras = Array(original)
         for (i, c) in letras.enumerated() where TextosJuego.esHueco(c) && hallados[c] == nil {

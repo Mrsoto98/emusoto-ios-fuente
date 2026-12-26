@@ -54,13 +54,13 @@ extension ImagenJuego {
         return lienzo.makeImage()
     }
 
-    /// Los textos en inglés que hay en la imagen
-    func leerTextos() async throws -> [TextoLeido] {
+    /// Los textos que hay en la imagen, con el lector de ese idioma. El del japonés también lee las letras del inglés, pero peor
+    func leerTextos(_ idioma: IdiomaJuego) async throws -> [TextoLeido] {
         try await Task.detached(priority: .userInitiated) {
             guard let grande = paraLeer else { return [] }
             let peticion = VNRecognizeTextRequest()
             peticion.recognitionLevel = .accurate
-            peticion.recognitionLanguages = ["en-US"]
+            peticion.recognitionLanguages = idioma == .japones ? ["ja-JP", "en-US"] : ["en-US"]
             peticion.usesLanguageCorrection = true
             try VNImageRequestHandler(cgImage: grande, options: [:]).perform([peticion])
             let lineas = (peticion.results ?? []).compactMap { hallado -> TextoLeido.Linea? in
@@ -69,7 +69,7 @@ extension ImagenJuego {
                 let c = hallado.boundingBox
                 return TextoLeido.Linea(caja: CGRect(x: c.minX, y: 1 - c.maxY, width: c.width, height: c.height), texto: texto)
             }
-            return TextoLeido.juntar(lineas, proporcion: CGFloat(ancho) / CGFloat(max(alto, 1)))
+            return TextoLeido.juntar(idioma == .japones ? TextoLeido.sinLecturas(lineas) : lineas, proporcion: CGFloat(ancho) / CGFloat(max(alto, 1)))
         }.value
     }
 }

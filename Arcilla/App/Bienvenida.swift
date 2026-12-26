@@ -8,10 +8,10 @@ struct Bienvenida: View {
     let alAcabar: () -> Void
 
     private enum Paso: Int, CaseIterable {
-        case hola, color, estilo, carcasas, menu, calidad, traducir, mas, juegos
+        case hola, color, estilo, armar, carcasas, menu, calidad, traducir, mas, juegos
 
         /// Tiene algo para tocar, que necesita más sitio
-        var conMuestra: Bool { rawValue >= Paso.carcasas.rawValue && self != .juegos }
+        var conMuestra: Bool { rawValue >= Paso.armar.rawValue && self != .juegos }
     }
 
     /// Quien ya juega en el idioma de los juegos no tiene nada que traducir
@@ -30,6 +30,7 @@ struct Bienvenida: View {
         case .hola: .wave
         case .color: .cheer
         case .estilo: .fix
+        case .armar: .cheer
         case .carcasas: .thumb
         case .menu: menuAbierto ? .sleep : .point
         case .calidad: .run
@@ -77,6 +78,8 @@ struct Bienvenida: View {
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 30).onEnded { v in
+                // Ahí se desliza para ver más colores y botones
+                if paso == .armar { return }
                 if v.translation.width < -60 { mover(1) } else if v.translation.width > 60 { mover(-1) }
             })
         }
@@ -142,7 +145,7 @@ struct Bienvenida: View {
                 }
             }
         case .estilo:
-            textos("¿De qué estoy hecha?", "Cambia los botones, los menús y los cartuchos.", colores)
+            textos("¿De qué estoy hecha?", "Cambia los botones y los menús.", colores)
             HStack(spacing: 10) {
                 ForEach(EstiloArte.allCases) { e in
                     VStack(spacing: 5) {
@@ -159,11 +162,12 @@ struct Bienvenida: View {
                     .onTapGesture {
                         Vibracion.toque()
                         estilo = e
-                        // La consola básica se hace de lo mismo
-                        materialId = e.rawValue
+                        // La consola básica solo se hace de lo mismo cuando es brillante
+                        materialId = (e == .glossy ? MaterialCarcasa.glossy : .plastic).rawValue
                     }
                 }
             }
+        case .armar: MuestraArmar(carcasa: $carcasa, colores: colores, tumbado: tumbado)
         case .carcasas: MuestraCarcasas(colores: colores)
         case .menu: MuestraMenu(estilo: estilo, carcasa: carcasa, colores: colores, abierto: $menuAbierto)
         case .calidad: MuestraCalidad(carcasa: carcasa, colores: colores, tumbado: tumbado)

@@ -96,7 +96,7 @@ enum Preferencias {
         core.velocidadRapida = velocidadRapida
         aplicarVolumen()
         core.retrasoSonido = Retraso(rawValue: UserDefaults.standard.string(forKey: retraso) ?? "")?.segundos ?? Retraso.medio.segundos
-        core.filtro = opciones.filtro.motor
+        core.filtro = opciones.filtroMotor(consola)
 
         var extra: [String: String] = [:]
         switch consola {
@@ -214,14 +214,20 @@ enum SitioContador: String, CaseIterable, Identifiable {
 
 /// Cómo se amplían los juegos de DS, GBA y Game Boy (RetroFilter en Android).
 enum FiltroImagen: String, CaseIterable, Identifiable, Codable {
-    case suave, nitido, lcd, crt
+    case original, suave, lcd, crt
+
+    /// «Píxel nítido» se quitó porque se veía igual que «Original»: quien lo tenía puesto pasa a ese.
+    init(from decoder: Decoder) throws {
+        let guardado = try decoder.singleValueContainer().decode(String.self)
+        self = FiltroImagen(rawValue: guardado) ?? .original
+    }
 
     var id: String { rawValue }
 
     var nombre: String {
         switch self {
+        case .original: T("Original")
         case .suave: T("HD suave")
-        case .nitido: T("Píxel nítido")
         case .lcd: T("Pantalla LCD")
         case .crt: T("Tele antigua")
         }
@@ -229,8 +235,8 @@ enum FiltroImagen: String, CaseIterable, Identifiable, Codable {
 
     var motor: EmuFiltro {
         switch self {
+        case .original: .original
         case .suave: .suave
-        case .nitido: .nitido
         case .lcd: .lcd
         case .crt: .crt
         }
@@ -272,7 +278,7 @@ struct OpcionesJuego: Codable, Equatable {
         self.rapido = rapido
     }
 
-    /// Redibuja con más detalle las texturas de la 3DS (isSharp en Android).
+    /// Redibuja con más detalle las texturas de la 3DS y el 2D de la DS (isSharp e isSmooth en Android). En las dos, desde ×2.
     var dibujos: Bool {
         get { mejoraDibujos ?? true }
         set { mejoraDibujos = newValue }
@@ -281,8 +287,13 @@ struct OpcionesJuego: Codable, Equatable {
     /// Lo mismo que `calidad`, para el 3D de la DS. Aparte, porque antes de que existiera se guardaba una calidad que no hacía nada.
     /// A quien ya tenía puesto un filtro no se le quita: solo se ven con ×1.
     var calidadDS: Int {
-        get { min(max(hdDS ?? (filtro == .nitido ? PotenciaMovil.calidad(.ds) : 1), 1), 4) }
+        get { min(max(hdDS ?? (filtro == .original ? PotenciaMovil.calidad(.ds) : 1), 1), 4) }
         set { hdDS = newValue }
+    }
+
+    /// El filtro con el que se enseña la imagen. En la DS en HD no se usan los demás: solo se redibujan los dibujos.
+    func filtroMotor(_ consola: Consola) -> EmuFiltro {
+        consola == .ds && calidadDS > 1 && dibujos ? .dibujos : filtro.motor
     }
 
     private static func clave(_ consola: Consola) -> String { "opciones.\(consola.rawValue)" }
@@ -305,7 +316,7 @@ struct OpcionesJuego: Codable, Equatable {
         // Hasta ahora la calidad se guardaba suelta
         let suelta = consola == .tres ? UserDefaults.standard.object(forKey: "escala3ds") as? Int : nil
         let calidad = suelta ?? PotenciaMovil.calidad(consola)
-        return OpcionesJuego(calidad: min(max(calidad, 1), 4), filtro: consola.pocosPixeles ? .suave : .nitido, rapido: false)
+        return OpcionesJuego(calidad: min(max(calidad, 1), 4), filtro: consola.pocosPixeles ? .suave : .original, rapido: false)
     }
 
     /// La primera vez que se abre un juego de 3DS o PSP se pregunta la calidad, como en Android.
@@ -341,13 +352,17 @@ enum CarcasaJuego {
             if ajustes.object(forKey: nueva) == nil { ajustes.set(tema, forKey: nueva) }
             ajustes.removeObject(forKey: vieja)
         }
+        // Los que iban con la consola de piezas, que ya no se puede elegir, pasan a la básica
+        for (clave, tema) in ajustes.dictionaryRepresentation() where clave.hasPrefix("carcasaJuego_") && (tema as? String)?.isEmpty == true {
+            ajustes.set(Carcasas.basica, forKey: clave)
+        }
     }
 
-    /// nil: usa la de su consola. Vacía, como en el resto: de piezas
+    /// nil: usa la de su consola
     static func de(_ juego: Juego) -> String? {
         guard let tema = UserDefaults.standard.string(forKey: clave(juego)) else { return nil }
         // Puede ser de una carcasa que ya no está en la app
-        return tema.isEmpty || tema == Carcasas.basica || Carcasas.hay(tema, consola: juego.consola) ? tema : nil
+        return tema == Carcasas.basica || Carcasas.hay(tema, consola: juego.consola) ? tema : nil
     }
 
     static func guardar(_ tema: String?, juego: Juego) {

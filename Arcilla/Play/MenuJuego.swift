@@ -9,12 +9,14 @@ struct MenuJuego: View {
     let silenciado: Bool
     let conMicro: Bool
     let microEncendido: Bool
+    /// Las cámaras de la 3DS están viendo algo
+    let camaraEncendida: Bool
     /// En la DSi el motor no sabe guardar momentos
     let conMomentos: Bool
     let conLogros: Bool
     let accion: (Accion) -> Void
 
-    enum Accion { case seguir, guardar, cargar, traducir, juntos, rebobinar, trucos, logros, pantallas, calidad, reiniciar, salir, acelerar, silenciar, micro, start }
+    enum Accion { case seguir, guardar, cargar, traducir, juntos, rebobinar, trucos, logros, pantallas, calidad, reiniciar, salir, acelerar, silenciar, micro, camara, start }
 
     private struct Ficha: Identifiable {
         let icono: IconoArte
@@ -134,6 +136,7 @@ struct MenuJuego: View {
             Interruptor(texto: "Silenciar", icono: "speaker.slash.fill", activo: silenciado, accion: .silenciar),
         ]
         if conMicro { lista.append(Interruptor(texto: "Micrófono", icono: "mic.fill", activo: microEncendido, accion: .micro)) }
+        if consola == .tres { lista.append(Interruptor(texto: "Cámara", icono: "camera.fill", activo: camaraEncendida, accion: .camara)) }
         // Donde START abre este menú, aquí se le manda al juego
         if consola.teclaMenu == .START { lista.append(Interruptor(texto: "Pulsar START", icono: "bolt.fill", activo: false, accion: .start)) }
         return lista
@@ -340,7 +343,7 @@ struct PanelCalidad: View {
                         pista("Los cambios se ven al seguir jugando.", colores)
                     } else {
                         SelectorFiltro(filtro: $opciones.filtro, colores: colores)
-                        pista("Estos juegos tienen muy pocos píxeles. Así se amplían.", colores)
+                        pista("Estos juegos tienen muy pocos píxeles. Así se amplían. «Original» los deja como son, sin mejoras.", colores)
                     }
                     if hayOcultos {
                         BotonAjuste("Mostrar los botones ocultos", "eye", accion: alMostrarBotones)

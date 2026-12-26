@@ -1,0 +1,391 @@
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 1623e56..f46c09e 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -69,6 +69,7 @@ public:
+     std::unique_ptr<EmuWindow_LibRetro> emu_window;
+     bool game_loaded = false;
+     bool first_run_loop = true;
++    u32 frames_since_start = 0;
+     struct retro_hw_render_callback hw_render{};
+ };
+ 
+@@ -223,6 +224,22 @@ static void UpdateSettings() {
+ /**
+  * libretro callback; Called every game tick.
+  */
++/**
++ * A game that closes itself (some do it after failing to save) would leave nothing running, and
++ * there is no home menu to go back to. Start it again, as the user would do.
++ */
++static bool RestartClosedGame() {
++    // One that closes as soon as it starts would do it forever
++    constexpr u32 MinFramesBetweenStarts = 300;
++    if (emu_instance->frames_since_start < MinFramesBetweenStarts) {
++        return false;
++    }
++    LOG_INFO(Frontend, "The game has closed itself, starting it again");
++    retro_reset();
++    LibRetro::UploadVideoFrame(nullptr, 0, 0, 0);
++    return true;
++}
++
+ void retro_run() {
+     if (!emu_instance->game_loaded) {
+         // Game failed to load (e.g. encrypted ROM, bad path).
+@@ -232,6 +249,8 @@ void retro_run() {
+         return;
+     }
+ 
++    emu_instance->frames_since_start++;
++
+     // Check to see if we actually have any config updates to process.
+     if (LibRetro::HasUpdatedConfig()) {
+         LibRetro::ParseCoreOptions();
+@@ -296,6 +315,10 @@ void retro_run() {
+     while (!emu_instance->emu_window->HasSubmittedFrame()) {
+         auto result = Core::System::GetInstance().RunLoop();
+ 
++        if (result == Core::System::ResultStatus::ShutdownRequested && RestartClosedGame()) {
++            return;
++        }
++
+         if (result != Core::System::ResultStatus::Success) {
+             std::string errorContent = Core::System::GetInstance().GetStatusDetails();
+             std::string msg;
+@@ -513,6 +536,7 @@ void retro_reset() {
+     Core::System::GetInstance().Shutdown();
+     emu_instance->game_loaded = do_load_game();
+     emu_instance->first_run_loop = true;
++    emu_instance->frames_since_start = 0;
+ }
+ 
+ /**
+diff --git a/src/common/file_util.cpp b/src/common/file_util.cpp
+index 0fb50ed..3f3acd9 100644
+--- a/src/common/file_util.cpp
++++ b/src/common/file_util.cpp
+@@ -1065,6 +1065,21 @@ std::string SerializePath(const std::string& input, bool is_saving) {
+     StringReplace(result, "%CITRA_USER_DIR%", GetUserPath(UserPath::UserDir), is_saving);
+     StringReplace(result, "%CITRA_USER_SDMC%", GetUserPath(UserPath::SDMCDir), is_saving);
+     StringReplace(result, "%CITRA_USER_NAND%", GetUserPath(UserPath::NANDDir), is_saving);
++
++    // Save states made before used the placeholders in only a few paths. The user folder can be
++    // somewhere else since then: iOS moves the whole app to a new folder every time it is updated.
++    if (!is_saving) {
++        const std::string& user_dir = GetUserPath(UserPath::UserDir);
++        const auto name_start =
++            user_dir.size() < 2 ? std::string::npos : user_dir.rfind('/', user_dir.size() - 2);
++        if (name_start != std::string::npos && !result.starts_with(user_dir)) {
++            const std::string folder_name = user_dir.substr(name_start);
++            const auto old_dir = result.find(folder_name);
++            if (old_dir != std::string::npos) {
++                result.replace(0, old_dir + folder_name.size(), user_dir);
++            }
++        }
++    }
+     return result;
+ }
+ 
+diff --git a/src/common/file_util.h b/src/common/file_util.h
+index 400a2e6..2af8855 100644
+--- a/src/common/file_util.h
++++ b/src/common/file_util.h
+@@ -78,6 +78,18 @@ enum class UserPath {
+ // Replaces install-specific paths with standard placeholders, and back again
+ std::string SerializePath(const std::string& input, bool is_saving);
+ 
++// Serializes a path as a plain string, in the same place and format as before placeholders were used
++template <class Archive>
++void SerializePlainPath(Archive& ar, std::string& path) {
++    if constexpr (Archive::is_saving::value) {
++        std::string portable = SerializePath(path, true);
++        ar & portable;
++    } else {
++        ar & path;
++        path = SerializePath(path, false);
++    }
++}
++
+ // A serializable path string
+ struct Path : public boost::serialization::wrapper_traits<const Path> {
+     std::string& str;
+diff --git a/src/core/cheats/cheats.cpp b/src/core/cheats/cheats.cpp
+index 0c1d994..2f785ab 100644
+--- a/src/core/cheats/cheats.cpp
++++ b/src/core/cheats/cheats.cpp
+@@ -16,6 +16,7 @@ namespace Cheats {
+ // Luma3DS uses this interval for applying cheats, so to keep consistent behavior
+ // we use the same value
+ constexpr u64 run_interval_ticks = 50'000'000;
++constexpr u64 first_run_ticks = 5 * BASE_CLOCK_RATE_ARM11;
+ 
+ CheatEngine::CheatEngine(Core::System& system_) : system{system_} {}
+ 
+@@ -25,12 +26,14 @@ CheatEngine::~CheatEngine() {
+     }
+ }
+ 
+-void CheatEngine::Connect(u32 process_id) {
++void CheatEngine::Connect(u32 process_id, bool just_started) {
+     this->process_id = process_id;
+     event = system.CoreTiming().RegisterEvent(
+         "CheatCore::run_event",
+         [this](u64 thread_id, s64 cycle_late) { RunCallback(thread_id, cycle_late); });
+-    system.CoreTiming().ScheduleEvent(run_interval_ticks, event);
++    // A save state brings its own scheduled run. Without this every load would add one more
++    system.CoreTiming().RemoveEvent(event);
++    system.CoreTiming().ScheduleEvent(just_started ? first_run_ticks : run_interval_ticks, event);
+ }
+ 
+ std::span<const std::shared_ptr<CheatBase>> CheatEngine::GetCheats() const {
+diff --git a/src/core/cheats/cheats.h b/src/core/cheats/cheats.h
+index cbd083b..f21b4ab 100644
+--- a/src/core/cheats/cheats.h
++++ b/src/core/cheats/cheats.h
+@@ -29,8 +29,9 @@ public:
+     explicit CheatEngine(Core::System& system);
+     ~CheatEngine();
+ 
+-    /// Registers the cheat execution callback.
+-    void Connect(u32 process_id);
++    /// Registers the cheat execution callback. The cheats wait for a game that has just started to
++    /// set up its memory, but not for one that comes from a save state.
++    void Connect(u32 process_id, bool just_started);
+ 
+     /// Returns a span of the currently active cheats.
+     std::span<const std::shared_ptr<CheatBase>> GetCheats() const;
+diff --git a/src/core/cheats/gateway_cheat.cpp b/src/core/cheats/gateway_cheat.cpp
+index 45a6fd7..2c6c50c 100644
+--- a/src/core/cheats/gateway_cheat.cpp
++++ b/src/core/cheats/gateway_cheat.cpp
+@@ -84,6 +84,8 @@ static inline void LoopExecuteVariantOp(State& state) {
+ 
+ static inline void FullTerminateOp(State& state) {
+     if (state.loop_flag) {
++        // The conditions end here too. With one of them still open the loop would never be counted
++        state.if_flag = 0;
+         state.current_line_nr = state.loop_back_line - 1;
+     } else {
+         state.offset = 0;
+@@ -252,9 +254,17 @@ void GatewayCheat::Execute(Core::System& system, u32 process_id) const {
+         memory.Write32(*process, addr, value);
+     };
+ 
++    // The game waits until this ends, so a cheat with a wrong loop would freeze it
++    constexpr std::size_t MaxExecutedLines = 200'000;
++    std::size_t executed_lines = 0;
++
+     for (state.current_line_nr = 0; state.current_line_nr < cheat_lines.size();
+          state.current_line_nr++) {
+-        auto line = cheat_lines[state.current_line_nr];
++        if (++executed_lines > MaxExecutedLines) {
++            LOG_ERROR(Core_Cheats, "Cheat {} stopped, its loop does not end", name);
++            return;
++        }
++        const auto& line = cheat_lines[state.current_line_nr];
+         if (state.if_flag > 0) {
+             switch (line.type) {
+             case CheatType::GreaterThan32:
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 5055607..446baa4 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -526,7 +526,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
+     }
+ 
+     cheat_engine.LoadCheatFile(title_id);
+-    cheat_engine.Connect(process->process_id);
++    cheat_engine.Connect(process->process_id, true);
+ 
+     perf_stats = std::make_unique<PerfStats>(title_id);
+ 
+@@ -1022,7 +1022,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
+         u32 cheats_pid;
+         ar & cheats_pid;
+         timing->UnlockEventQueue();
+-        cheat_engine.Connect(cheats_pid);
++        cheat_engine.Connect(cheats_pid, false);
+ 
+         if (Settings::values.custom_textures) {
+             custom_tex_manager->FindCustomTextures();
+diff --git a/src/core/file_sys/archive_extsavedata.h b/src/core/file_sys/archive_extsavedata.h
+index d51e180..476d197 100644
+--- a/src/core/file_sys/archive_extsavedata.h
++++ b/src/core/file_sys/archive_extsavedata.h
+@@ -11,6 +11,7 @@
+ #include <boost/serialization/export.hpp>
+ #include <boost/serialization/string.hpp>
+ #include "common/common_types.h"
++#include "common/file_util.h"
+ #include "core/file_sys/archive_backend.h"
+ #include "core/file_sys/artic_cache.h"
+ #include "core/hle/result.h"
+@@ -87,7 +88,7 @@ private:
+         ar& boost::serialization::base_object<ArchiveFactory>(*this);
+         ar& boost::serialization::base_object<ArticCacheProvider>(*this);
+         ar & type;
+-        ar & mount_point;
++        FileUtil::SerializePlainPath(ar, mount_point);
+     }
+     friend class boost::serialization::access;
+ };
+diff --git a/src/core/file_sys/archive_nand.h b/src/core/file_sys/archive_nand.h
+index b3bf862..fb1a7b6 100644
+--- a/src/core/file_sys/archive_nand.h
++++ b/src/core/file_sys/archive_nand.h
+@@ -9,6 +9,7 @@
+ #include <boost/serialization/base_object.hpp>
+ #include <boost/serialization/export.hpp>
+ #include <boost/serialization/string.hpp>
++#include "common/file_util.h"
+ #include "core/file_sys/archive_backend.h"
+ #include "core/hle/result.h"
+ 
+@@ -50,7 +51,7 @@ protected:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArchiveBackend>(*this);
+-        ar & mount_point;
++        FileUtil::SerializePlainPath(ar, mount_point);
+         ar & archive_type;
+     }
+     friend class boost::serialization::access;
+@@ -103,7 +104,7 @@ private:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArchiveFactory>(*this);
+-        ar & nand_directory;
++        FileUtil::SerializePlainPath(ar, nand_directory);
+         ar & archive_type;
+     }
+     friend class boost::serialization::access;
+diff --git a/src/core/file_sys/archive_sdmc.h b/src/core/file_sys/archive_sdmc.h
+index 55f4d71..edb661a 100644
+--- a/src/core/file_sys/archive_sdmc.h
++++ b/src/core/file_sys/archive_sdmc.h
+@@ -9,6 +9,7 @@
+ #include <boost/serialization/base_object.hpp>
+ #include <boost/serialization/export.hpp>
+ #include <boost/serialization/string.hpp>
++#include "common/file_util.h"
+ #include "core/file_sys/archive_backend.h"
+ #include "core/hle/result.h"
+ 
+@@ -47,7 +48,7 @@ protected:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArchiveBackend>(*this);
+-        ar & mount_point;
++        FileUtil::SerializePlainPath(ar, mount_point);
+     }
+     friend class boost::serialization::access;
+ };
+@@ -79,7 +80,7 @@ private:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArchiveFactory>(*this);
+-        ar & sdmc_directory;
++        FileUtil::SerializePlainPath(ar, sdmc_directory);
+     }
+     friend class boost::serialization::access;
+ };
+diff --git a/src/core/file_sys/archive_sdmcwriteonly.h b/src/core/file_sys/archive_sdmcwriteonly.h
+index 1a711b5..fd257ad 100644
+--- a/src/core/file_sys/archive_sdmcwriteonly.h
++++ b/src/core/file_sys/archive_sdmcwriteonly.h
+@@ -65,7 +65,7 @@ private:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArchiveFactory>(*this);
+-        ar & sdmc_directory;
++        FileUtil::SerializePlainPath(ar, sdmc_directory);
+     }
+     friend class boost::serialization::access;
+ };
+diff --git a/src/core/file_sys/archive_source_sd_savedata.h b/src/core/file_sys/archive_source_sd_savedata.h
+index 1914983..05664d0 100644
+--- a/src/core/file_sys/archive_source_sd_savedata.h
++++ b/src/core/file_sys/archive_source_sd_savedata.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <boost/serialization/export.hpp>
+ #include <boost/serialization/string.hpp>
++#include "common/file_util.h"
+ #include "core/file_sys/archive_backend.h"
+ #include "core/file_sys/artic_cache.h"
+ #include "core/hle/result.h"
+@@ -51,7 +52,7 @@ private:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArticCacheProvider>(*this);
+-        ar & mount_point;
++        FileUtil::SerializePlainPath(ar, mount_point);
+     }
+     friend class boost::serialization::access;
+ };
+diff --git a/src/core/file_sys/archive_systemsavedata.h b/src/core/file_sys/archive_systemsavedata.h
+index 8abb5f1..eb6abd3 100644
+--- a/src/core/file_sys/archive_systemsavedata.h
++++ b/src/core/file_sys/archive_systemsavedata.h
+@@ -9,6 +9,7 @@
+ #include <boost/serialization/export.hpp>
+ #include <boost/serialization/string.hpp>
+ #include "common/common_types.h"
++#include "common/file_util.h"
+ #include "core/file_sys/archive_backend.h"
+ #include "core/file_sys/artic_cache.h"
+ #include "core/hle/result.h"
+@@ -56,7 +57,7 @@ private:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArchiveFactory>(*this);
+-        ar & base_path;
++        FileUtil::SerializePlainPath(ar, base_path);
+     }
+     friend class boost::serialization::access;
+ };
+diff --git a/src/core/file_sys/layered_fs.h b/src/core/file_sys/layered_fs.h
+index 135e9bf..c5d1c61 100644
+--- a/src/core/file_sys/layered_fs.h
++++ b/src/core/file_sys/layered_fs.h
+@@ -14,6 +14,7 @@
+ #include <boost/serialization/shared_ptr.hpp>
+ #include <boost/serialization/string.hpp>
+ #include "common/common_types.h"
++#include "common/file_util.h"
+ #include "common/swap.h"
+ #include "core/file_sys/romfs_reader.h"
+ 
+@@ -142,8 +143,8 @@ private:
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<RomFSReader>(*this);
+         ar & romfs;
+-        ar & patch_path;
+-        ar & patch_ext_path;
++        FileUtil::SerializePlainPath(ar, patch_path);
++        FileUtil::SerializePlainPath(ar, patch_ext_path);
+         ar & load_relocations;
+         if (Archive::is_loading::value) {
+             Load();
+diff --git a/src/core/file_sys/savedata_archive.h b/src/core/file_sys/savedata_archive.h
+index 8b53e58..803949f 100644
+--- a/src/core/file_sys/savedata_archive.h
++++ b/src/core/file_sys/savedata_archive.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <string>
++#include "common/file_util.h"
+ #include "core/file_sys/archive_backend.h"
+ #include "core/file_sys/directory_backend.h"
+ #include "core/file_sys/file_backend.h"
+@@ -43,7 +44,7 @@ private:
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int) {
+         ar& boost::serialization::base_object<ArchiveBackend>(*this);
+-        ar & mount_point;
++        FileUtil::SerializePlainPath(ar, mount_point);
+         ar & allow_zero_size_create;
+     }
+     friend class boost::serialization::access;

@@ -96,7 +96,7 @@ struct PaginaAyuda: View {
         ("El juego va lento",
          "Abre el menú de pausa, toca Calidad, ponla en ×1 y activa el modo rápido. La 3DS y la PSP piden un iPhone potente, y aun así algunos juegos irán lentos. También ayuda cerrar otras apps y dejar que el móvil se enfríe."),
         ("¿Cómo consigo más calidad de imagen?",
-         "Mantén pulsado un juego o, mientras juegas, toca Calidad en el menú de pausa. La 3DS y la PSP se dibujan hasta con cuatro veces más resolución. Los juegos de DS, GBA y Game Boy tienen filtros que suavizan o afinan la imagen."),
+         "Mantén pulsado un juego o, mientras juegas, toca Calidad en el menú de pausa. La DS, la 3DS y la PSP se dibujan hasta con cuatro veces más resolución, y en la DS y la 3DS también puedes mejorar los dibujos. Los juegos de GBA y Game Boy tienen filtros que suavizan la imagen."),
         ("¿A qué puedo jugar online?",
          "A los juegos de DS con Nintendo WFC, con servidores de fans. Game Boy, GBA, 3DS y PSP no tienen online en esta app."),
         ("¿Se guarda mi partida?",

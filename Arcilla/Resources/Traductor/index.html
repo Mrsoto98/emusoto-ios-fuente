@@ -21,7 +21,9 @@ mini-batch-words: 1024
 workspace: 128
 max-length-factor: 2.0
 `;
-let service, model;
+let service;
+/** One for each pair of languages, such as «en-es» */
+const models = {};
 
 async function bytes(url) {
     const answer = await fetch(url);
@@ -41,8 +43,11 @@ const engine = new Promise((resolve, reject) => {
     };
 });
 
-/** @param vocabs Names of one file, or of two if each language has its own */
-async function load(vocabs) {
+/**
+ * @param pair The languages, which is also the folder of their files
+ * @param vocabs Names of one file, or of two if each language has its own
+ */
+async function load(pair, vocabs) {
     try {
         await engine;
         const memory = (data, alignment) => {
@@ -51,19 +56,19 @@ async function load(vocabs) {
             return place;
         };
         const words = new Module.AlignedMemoryList();
-        for (const name of vocabs) words.push_back(memory(await bytes('model/' + name), 64));
-        const weights = memory(await bytes('model/model'), 256);
-        const shortlist = memory(await bytes('model/lexicalShortlist'), 64);
-        model = new Module.TranslationModel(CONFIG, weights, shortlist, words, null);
-        service = new Module.BlockingService({cacheSize: 0});
-        translate(-1, ['Hello.']);
+        for (const name of vocabs) words.push_back(memory(await bytes(`model/${pair}/${name}`), 64));
+        const weights = memory(await bytes(`model/${pair}/model`), 256);
+        const shortlist = memory(await bytes(`model/${pair}/lexicalShortlist`), 64);
+        models[pair] = new Module.TranslationModel(CONFIG, weights, shortlist, words, null);
+        service ??= new Module.BlockingService({cacheSize: 0});
+        translate(-1, pair, ['Hello.']);
         app.onLoaded(null);
     } catch (error) {
         app.onLoaded(String(error));
     }
 }
 
-function translate(id, texts) {
+function translate(id, pair, texts) {
     try {
         const input = new Module.VectorString();
         const options = new Module.VectorResponseOptions();
@@ -71,7 +76,7 @@ function translate(id, texts) {
             input.push_back(text);
             options.push_back({alignment: false, html: false, qualityScores: false});
         });
-        const answers = service.translate(model, input, options);
+        const answers = service.translate(models[pair], input, options);
         const result = texts.map((_, index) => answers.get(index).getTranslatedText());
         [input, options, answers].forEach(it => it.delete());
         if (id >= 0) app.onTranslated(id, JSON.stringify(result), null);

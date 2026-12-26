@@ -79,12 +79,25 @@ enum ClaveAjuste {
         conModo("\(consola.rawValue).c.\(e.rawValue)", consola, modo)
     }
 
-    static func pantalla(_ indice: Int, _ consola: Consola, _ modo: ModoPantallas, conCarcasa: Bool) -> String {
-        "\(consola.rawValue).p.\(conCarcasa ? "c" : "s").\(consola.unica ? "una" : modo.rawValue).\(indice)"
+    /// Con las pantallas cambiadas se guarda aparte: si no, al mover o agrandar una se cambiaría también la otra, que va luego a ese sitio.
+    static func pantalla(_ indice: Int, _ consola: Consola, _ modo: ModoPantallas, conCarcasa: Bool, cambiadas: Bool) -> String {
+        "\(consola.rawValue).p.\(conCarcasa ? "c" : "s").\(consola.unica ? "una" : modo.rawValue).\(indice)\(cambiadas && !consola.unica ? alReves : "")"
+    }
+
+    private static let alReves = ".cambiadas"
+
+    /// La clave del mismo sitio con las pantallas en el otro orden.
+    static func otroOrden(_ clave: String) -> String {
+        clave.hasSuffix(alReves) ? String(clave.dropLast(alReves.count)) : clave + alReves
     }
 
     static func pequeno(_ b: BotonPequeno, _ consola: Consola, _ modo: ModoPantallas, conCarcasa: Bool) -> String {
         conModo("\(consola.rawValue).u.\(conCarcasa ? "c" : "s").\(b.rawValue)", consola, modo)
+    }
+
+    /// «emesoto.es» en la carcasa (NombreCarcasa)
+    static func nombre(_ consola: Consola, _ modo: ModoPantallas) -> String {
+        conModo("\(consola.rawValue).c.NOMBRE", consola, modo)
     }
 
     /// Antes los botones pequeños se movían todos juntos con una sola clave.
@@ -142,61 +155,125 @@ enum ClaveAjuste {
 extension AjusteMando {
     static let escalas: ClosedRange<Double> = 0.4...2.5
 
-    /// El rectángulo movido (en fracción de `unidad`) y agrandado. El centro no se sale de `limites`.
+    /// Cuánto se ha agrandado una pieza que sin tocarla ocuparía `r`.
+    func escalaReal(_ r: CGRect, _ limites: CGRect) -> Double {
+        guard let ancho, r.width > 0 else { return escala }
+        return ancho * Double(limites.width / r.width)
+    }
+
+    /// Sin meterse en la franja de abajo, donde iOS toma cualquier toque por el gesto de cerrar la app.
+    static func sinGesto(_ r: CGRect, vista: CGSize, seguro: EdgeInsets) -> CGRect {
+        guard seguro.bottom > 0 else { return r }
+        return r.offsetBy(dx: 0, dy: min(0, vista.height - seguro.bottom - r.maxY))
+    }
+
+    /// Fuera de esa franja y de debajo de la cámara.
+    static func aLaVista(_ r: CGRect, vista: CGSize, seguro: EdgeInsets) -> CGRect {
+        let s = sinGesto(r, vista: vista, seguro: seguro)
+        let d = NombreCarcasa.fueraDeCamara([s], vista: vista, seguro: seguro)
+        return s.offsetBy(dx: d.width, dy: d.height)
+    }
+
+    /// El rectángulo movido y agrandado. `limites`: la vista, de la que el centro no se sale. `unidad`: la de `dx` y `dy`
     func aplicar(_ r: CGRect, unidad: CGSize, limites: CGRect) -> CGRect {
-        let x = min(max(r.midX + dx * unidad.width, limites.minX), limites.maxX)
-        let y = min(max(r.midY + dy * unidad.height, limites.minY), limites.maxY)
-        let w = r.width * escala
-        let h = r.height * escala
+        let centroX = x.map { limites.minX + $0 * limites.width } ?? r.midX + dx * unidad.width
+        let centroY = y.map { limites.minY + $0 * limites.height } ?? r.midY + dy * unidad.height
+        let x = min(max(centroX, limites.minX), limites.maxX)
+        let y = min(max(centroY, limites.minY), limites.maxY)
+        let k = escalaReal(r, limites)
+        let w = r.width * k
+        let h = r.height * k
         return CGRect(x: x - w / 2, y: y - h / 2, width: w, height: h)
     }
 }
 
 extension Escena {
     /// Pone encima de lo de siempre lo que la persona ha movido y agrandado.
-    mutating func ajustar(_ ajustes: [String: AjusteMando], consola: Consola, modo: ModoPantallas, vista: CGSize) {
+    mutating func ajustar(_ ajustes: [String: AjusteMando], consola: Consola, modo: ModoPantallas, cambiadas: Bool, vista: CGSize,
+                          dibujo: DibujoCarcasa?, seguro: EdgeInsets) {
         let con = carcasa != nil
         let todo = CGRect(origin: .zero, size: vista)
         func movido(_ clave: String, _ r: CGRect) -> CGRect? {
             guard let a = ajustes[clave], a != AjusteMando() else { return nil }
             return a.aplicar(r, unidad: vista, limites: todo)
         }
+        func boton(_ clave: String, _ r: CGRect) -> CGRect? {
+            movido(clave, r).map { AjusteMando.aLaVista($0, vista: vista, seguro: seguro) }
+        }
         if let plan = carcasa { extras = MandosCarcasa.extras(plan.teclas, consola: consola) }
 
         let antes = colocacion.trozos.map(\.destino)
         let tactil = colocacion.tactil
         for i in colocacion.trozos.indices {
-            guard let r = movido(ClaveAjuste.pantalla(i, consola, modo, conCarcasa: con), antes[i]) else { continue }
+            guard let r = movido(ClaveAjuste.pantalla(i, consola, modo, conCarcasa: con, cambiadas: cambiadas), antes[i]) else { continue }
             colocacion.trozos[i].destino = r
             if tactil == antes[i] { colocacion.tactil = r }
         }
         pequenos = BotonPequeno.sitios(consola, en: utiles)
         for (b, r0) in pequenos {
-            if let r = movido(ClaveAjuste.pequeno(b, consola, modo, conCarcasa: con), r0) { pequenos[b] = r }
+            if let r = boton(ClaveAjuste.pequeno(b, consola, modo, conCarcasa: con), r0) { pequenos[b] = r }
         }
 
         guard var plan = carcasa else { return }
+        // X, Y, A y B se apartan juntos de la cámara, para que no pierdan su forma
+        var caras: [TeclaCarcasa: CGRect] = [:]
+        for (t, s) in plan.teclas where t.esCara {
+            caras[t] = movido(ClaveAjuste.tecla(t, consola, modo), s.rect).map { AjusteMando.sinGesto($0, vista: vista, seguro: seguro) }
+        }
+        let aparte = NombreCarcasa.fueraDeCamara(Array(caras.values), vista: vista, seguro: seguro)
         for (t, s) in plan.teclas {
-            guard let r = movido(ClaveAjuste.tecla(t, consola, modo), s.rect) else { continue }
+            let suyo = t.esCara ? caras[t]?.offsetBy(dx: aparte.width, dy: aparte.height) : boton(ClaveAjuste.tecla(t, consola, modo), s.rect)
+            guard let r = suyo else { continue }
             let k = r.width / s.rect.width
             let lienzo = plan.lienzos[t] ?? plan.imagen
             // El dibujo entero, llevado a donde el botón queda en su sitio nuevo
             plan.lienzos[t] = CGRect(x: r.midX + (lienzo.minX - s.x) * k, y: r.midY + (lienzo.minY - s.y) * k,
                                      width: lienzo.width * k, height: lienzo.height * k)
             plan.teclas[t] = SitioTecla(x: r.midX, y: r.midY, rx: s.rx * k, ry: s.ry * k)
+            // Al ocultar uno también hay que quitarlo del dibujo
             plan.movida = true
+            plan.ajustada = false
+            if ajustes[ClaveAjuste.tecla(t, consola, modo)]?.estaOculto == true { plan.ocultas.insert(t) }
         }
         for (e, r0) in extras {
-            if let r = movido(ClaveAjuste.extra(e, consola, modo), r0) { extras[e] = r }
+            if let r = boton(ClaveAjuste.extra(e, consola, modo), r0) { extras[e] = r }
         }
         if colocacion.trozos.map(\.destino) != antes {
             plan.movida = true
-            plan.pantallasDelDibujo = antes
+            plan.ajustada = false
+            // Los marcos salen siempre de los huecos del dibujo
+            plan.pantallasDelDibujo = plan.pantallasDelDibujo ?? antes
             plan.cristales = colocacion.trozos.map(\.destino)
             plan.vidrios = plan.cristales.map { $0.insetBy(dx: -5, dy: -5) }
         }
         plan.colocacion = colocacion
         carcasa = plan
+
+        // El nombre, al final: se aparta de todo lo demás
+        guard let dibujo, let suyo = dibujo.nombre else { return }
+        let querido = plan.enVista(suyo, dibujo)
+        let clave = ClaveAjuste.nombre(consola, modo)
+        var botones = pequenos.filter { ajustes[ClaveAjuste.pequeno($0.key, consola, modo, conCarcasa: true)]?.estaOculto != true }.map(\.value)
+        botones += extras.filter { ajustes[ClaveAjuste.extra($0.key, consola, modo)]?.estaOculto != true }.map(\.value)
+        let pedido = movido(clave, querido) ?? querido
+        let sitio = NombreCarcasa.colocar(pedido, plan: plan, dibujo: dibujo, botones: botones, puesto: ajustes[clave]?.x != nil, vista: vista, seguro: seguro)
+        nombre = sitio ?? pedido
+        cabeElNombre = sitio != nil
+    }
+}
+
+/// Un botón que se puede ocultar, dentro de la pieza que se mueve.
+struct BotonOcultable: Identifiable {
+    /// La clave con la que se guarda (ClaveAjuste)
+    let clave: String
+    /// Si su pieza lleva varios botones: cuál es (EmuBoton)
+    var parte: Int?
+    let nombre: String
+    var id: String { "\(clave)#\(parte ?? -1)" }
+
+    func oculto(_ ajustes: [String: AjusteMando]) -> Bool {
+        guard let a = ajustes[clave] else { return false }
+        return a.estaOculto || parte.map { a.partesOcultas?.contains($0) == true } ?? false
     }
 }
 
@@ -208,16 +285,18 @@ struct PiezaMovible: Identifiable {
     let base: CGRect
     /// Donde está ahora
     let marco: CGRect
-    /// El movimiento se guarda en fracción de este tamaño
+    /// En las versiones anteriores, el movimiento se guardaba en fracción de este tamaño
     let unidad: CGSize
     /// Si son varias que van juntas (X, Y, A y B): lo que se guarda es lo de cada una. En `id` no se guarda nada
     var miembros: [PiezaMovible] = []
     /// Las pantallas del juego llevan un dibujo de muestra: 0 la de arriba, 1 la táctil
     var pantalla: Int?
-    /// La pinta la app (no viene en el dibujo): se puede cambiar su color y su forma, y quitarla
+    /// La pinta la app (no viene en el dibujo): se puede cambiar su color y su forma
     var conAspecto = false
-    /// Sin el menú no se podría salir del juego
-    var seOculta = false
+    /// Choca con lo demás: puede no estar donde lo dejó el dedo, y al arrastrarla se parte de donde se ve
+    var choca = false
+    /// Los botones que se pueden ocultar. El del menú no: sin él no se podría salir del juego
+    var ocultables: [BotonOcultable] = []
 }
 
 // MARK: - La pantalla de colocar
@@ -231,12 +310,16 @@ struct Colocador: View {
     /// Mientras se arrastra: se ve pero todavía no se guarda
     let alMover: ([String: AjusteMando]) -> Void
     let alGuardar: ([String: AjusteMando]) -> Void
+    /// Cambia las pantallas de sitio: en cada orden se colocan aparte. nil: solo hay una
+    let alCambiar: (() -> Void)?
     let alAcabar: () -> Void
 
     @Environment(\.aspectoConsola) private var vestido
     @State private var elegida: String?
     /// Cómo estaba todo al poner el dedo
     @State private var inicio: [String: AjusteMando]?
+    /// Dónde se veía al poner el dedo, si es una pieza que choca
+    @State private var salida: CGPoint?
     @State private var traslado = CGSize.zero
     @State private var pellizco: CGFloat = 1
     @State private var barraAbajo = false
@@ -299,21 +382,30 @@ struct Colocador: View {
         Vibracion.toque()
         elegida = p.id
         inicio = ajustes
+        salida = p.choca ? CGPoint(x: p.marco.midX, y: p.marco.midY) : nil
         traslado = .zero
         pellizco = 1
     }
 
     private func conCambio(_ p: PiezaMovible) -> [String: AjusteMando] {
-        cambiar(p, desde: inicio ?? ajustes, mover: traslado, por: Double(pellizco))
+        var antes = inicio ?? ajustes
+        if let s = salida, traslado != .zero || pellizco != 1 {
+            var a = antes[p.id] ?? AjusteMando()
+            a.x = Double(s.x / max(vista.width, 1))
+            a.y = Double(s.y / max(vista.height, 1))
+            antes[p.id] = a
+        }
+        return cambiar(p, desde: antes, mover: traslado, por: Double(pellizco))
     }
 
     /// Mueve y agranda una pieza. Las que van juntas se mueven lo mismo y crecen desde el centro de todas, para que no pierdan su forma.
     private func cambiar(_ p: PiezaMovible, desde antes: [String: AjusteMando], mover: CGSize, por cuanto: Double) -> [String: AjusteMando] {
         let piezas = p.miembros.isEmpty ? [p] : p.miembros
         let suyos = piezas.map { antes[$0.id] ?? AjusteMando() }
-        guard let primero = suyos.first else { return antes }
-        let k = escalaDentro(primero.escala * cuanto) / primero.escala
         let todo = CGRect(origin: .zero, size: vista)
+        let escalas = zip(piezas, suyos).map { $1.escalaReal($0.base, todo) }
+        guard let primera = escalas.first else { return antes }
+        let k = escalaDentro(primera * cuanto) / primera
         let sitios = zip(piezas, suyos).map { $1.aplicar($0.base, unidad: $0.unidad, limites: todo) }
         let union = sitios.dropFirst().reduce(sitios[0]) { $0.union($1) }
         let centros = sitios.map { CGPoint(x: union.midX + ($0.midX - union.midX) * k, y: union.midY + ($0.midY - union.midY) * k) }
@@ -323,14 +415,33 @@ struct Colocador: View {
             let maximo = tope - (c.max() ?? 0)
             return minimo <= maximo ? min(max(v, minimo), maximo) : (minimo + maximo) / 2
         }
-        let dx = dentro(mover.width, centros.map(\.x), vista.width)
-        let dy = dentro(mover.height, centros.map(\.y), vista.height)
+        var dx = dentro(mover.width, centros.map(\.x), vista.width)
+        var dy = dentro(mover.height, centros.map(\.y), vista.height)
+        if p.pantalla == nil, !p.choca, margenes.bottom > 0 {
+            // Que el dedo no siga bajando un botón que ya se ha parado encima del gesto de cerrar
+            let bajo = zip(centros, sitios).map { $0.y + $1.height * k / 2 }.max() ?? 0
+            dy = min(dy, vista.height - margenes.bottom - bajo)
+        }
+        if p.pantalla == nil, !p.choca {
+            // Ni que se quede debajo de la cámara
+            let puestos = zip(centros, sitios).map { c, r in
+                CGRect(x: c.x + dx - r.width * k / 2, y: c.y + dy - r.height * k / 2, width: r.width * k, height: r.height * k)
+            }
+            let fuera = NombreCarcasa.fueraDeCamara(puestos, vista: vista, seguro: margenes)
+            dx += fuera.width
+            dy += fuera.height
+        }
         var todos = antes
         for (i, pieza) in piezas.enumerated() {
             var a = suyos[i]
-            a.dx = Double((centros[i].x + dx - pieza.base.midX) / max(pieza.unidad.width, 1))
-            a.dy = Double((centros[i].y + dy - pieza.base.midY) / max(pieza.unidad.height, 1))
-            a.escala = suyos[i].escala * k
+            a.x = Double((centros[i].x + dx) / max(vista.width, 1))
+            a.y = Double((centros[i].y + dy) / max(vista.height, 1))
+            a.dx = 0
+            a.dy = 0
+            if k != 1 {
+                a.escala = escalas[i] * k
+                a.ancho = Double(pieza.base.width / max(vista.width, 1)) * a.escala
+            }
             todos[pieza.id] = a
         }
         return todos
@@ -346,15 +457,16 @@ struct Colocador: View {
 
     private func agrandar(_ cuanto: Double) {
         guard let pieza = piezas.first(where: { $0.id == elegida }) else { return }
-        let escala = (ajustes[pieza.miembros.first?.id ?? pieza.id] ?? AjusteMando()).escala
+        let primera = pieza.miembros.first ?? pieza
+        let escala = (ajustes[primera.id] ?? AjusteMando()).escalaReal(primera.base, CGRect(origin: .zero, size: vista))
         alGuardar(cambiar(pieza, desde: ajustes, mover: .zero, por: (escala + cuanto) / escala))
     }
 
     private func volverAlSitio() {
         var todos = ajustes
         for p in piezas where elegida == nil || p.id == elegida {
-            // Con una elegida vuelve a estar como al principio; con todas, los colores y las formas se quedan
-            for id in [p.id] + p.miembros.map(\.id) { todos[id] = elegida == nil ? todos[id]?.enSuSitio : nil }
+            // Con una elegida vuelve a estar como al principio; con todas, los colores y las formas se quedan. Lo oculto sigue oculto
+            for id in [p.id] + p.miembros.map(\.id) { todos[id] = elegida == nil ? todos[id]?.enSuSitio : todos[id]?.soloOculto }
         }
         alGuardar(todos)
     }
@@ -367,7 +479,53 @@ struct Colocador: View {
         alGuardar(todos)
     }
 
-    /// El color, la forma y si se ve el botón elegido (KeyOptions en Android).
+    private func ocultar(_ b: BotonOcultable, de todos: [BotonOcultable]) {
+        let si = !b.oculto(ajustes)
+        var nuevos = ajustes
+        var a = nuevos[b.clave] ?? AjusteMando()
+        if let parte = b.parte {
+            var partes = a.estaOculto ? Set(todos.compactMap(\.parte)) : Set(a.partesOcultas ?? [])
+            if si { partes.insert(parte) } else { partes.remove(parte) }
+            a.oculto = nil
+            a.partesOcultas = partes.isEmpty ? nil : partes.sorted()
+        } else {
+            a.oculto = si ? true : nil
+        }
+        nuevos[b.clave] = a
+        alGuardar(nuevos)
+    }
+
+    /// Ocultar el botón elegido o volver a mostrarlo (HideButtons en Android). Si son varios, cada uno con su letra.
+    private func ocultables(_ botones: [BotonOcultable]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if botones.count > 1 { Text(T("Ocultar")).font(.system(size: 12, weight: .bold, design: .rounded)).opacity(0.7) }
+            HStack(spacing: 8) {
+                ForEach(botones) { b in
+                    let oculto = b.oculto(ajustes)
+                    let accion = T(oculto ? "Mostrar" : "Ocultar")
+                    Button {
+                        Vibracion.toque()
+                        ocultar(b, de: botones)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: oculto ? "eye.slash.fill" : "eye.fill")
+                            Text(botones.count > 1 ? b.nombre : accion).lineLimit(1).minimumScaleFactor(0.6)
+                        }
+                        .foregroundStyle(oculto ? Tinta.ink : Tinta.cream)
+                        .padding(.horizontal, 6)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        // Los ocultos destacan, para volver a encontrarlos
+                        .background(RoundedRectangle(cornerRadius: 12).fill(oculto ? Tinta.amber : Color(hex: 0x2E2747)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(accion) \(b.nombre)")
+                }
+            }
+        }
+        .font(.system(size: 14, weight: .heavy, design: .rounded))
+    }
+
+    /// El color y la forma del botón elegido (KeyOptions en Android).
     private func aspecto(_ p: PiezaMovible) -> some View {
         let a = ajustes[p.id] ?? AjusteMando()
         return HStack(spacing: 10) {
@@ -389,21 +547,6 @@ struct Colocador: View {
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color(hex: 0x2E2747)))
             }
             .accessibilityLabel(T("Forma"))
-            if p.seOculta {
-                Button {
-                    Vibracion.toque()
-                    cambiarAspecto(p) { $0.oculto = a.estaOculto ? nil : true }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: a.estaOculto ? "eye" : "eye.slash")
-                        Text(T(a.estaOculto ? "Mostrar" : "Ocultar")).lineLimit(1).minimumScaleFactor(0.7)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color(hex: 0x2E2747)))
-                }
-                .buttonStyle(.plain)
-            }
         }
         .font(.system(size: 14, weight: .heavy, design: .rounded))
     }
@@ -422,6 +565,13 @@ struct Colocador: View {
                     // Una sola pieza se vuelve a mover enseguida; para todas se pregunta
                     if elegida == nil { preguntando = true } else { volverAlSitio() }
                 }
+                if let alCambiar, let elegida, piezas.contains(where: { $0.id == elegida && $0.pantalla != nil }) {
+                    boton("arrow.up.arrow.down") {
+                        self.elegida = ClaveAjuste.otroOrden(elegida)
+                        alCambiar()
+                    }
+                    .accessibilityLabel(T("Cambiar pantallas"))
+                }
                 boton(barraAbajo ? "chevron.up" : "chevron.down") { barraAbajo.toggle() }
                 Button {
                     Vibracion.toque()
@@ -436,11 +586,14 @@ struct Colocador: View {
                 .buttonStyle(.plain)
             }
             .font(.system(size: 15, weight: .heavy, design: .rounded))
-            if let p = piezas.first(where: { $0.id == elegida }), p.conAspecto { aspecto(p) }
+            if let p = piezas.first(where: { $0.id == elegida }) {
+                if p.conAspecto { aspecto(p) }
+                if !p.ocultables.isEmpty { ocultables(p.ocultables) }
+            }
         }
         .foregroundStyle(Tinta.cream)
         .padding(12)
-        .frame(maxWidth: 340)
+        .frame(maxWidth: 364)
         .background(RoundedRectangle(cornerRadius: 18).fill(Color(hex: 0x1F1933).opacity(0.95)))
         .padding(.top, margenes.top + 8)
         .padding(.bottom, margenes.bottom + 8)

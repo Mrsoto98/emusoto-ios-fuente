@@ -24,14 +24,17 @@ extension Arte {
     /// Una versión pequeña del dibujo (las carcasas son grandes y en una galería ocuparían mucha memoria).
     static func miniatura(_ nombre: String, carpeta: String, ancho: CGFloat) -> UIImage? {
         // La miniatura hecha va siempre en la app, para elegir una carcasa antes de descargarla
-        let entero = url(nombre, carpeta: carpeta)
+        let suyo = DibujoCarcasa.archivo(nombre)
+        let entero = url(suyo, carpeta: carpeta)
         let clave = "\(carpeta)/\(nombre)/\(Int(ancho))/\(entero != nil)" as NSString
         if let hecha = miniaturas.object(forKey: clave) { return hecha }
-        guard let archivo = entero ?? Bundle.main.url(forResource: nombre, withExtension: "webp", subdirectory: "\(carpeta)/mini"),
-              let original = UIImage(contentsOfFile: archivo.path) else { return nil }
+        guard let archivo = entero ?? Bundle.main.url(forResource: suyo, withExtension: "webp", subdirectory: "\(carpeta)/mini"),
+              let entera = UIImage(contentsOfFile: archivo.path) else { return nil }
+        let original = Carcasas.estirar(entera, nombre, carpeta: carpeta)
         let escala = UIScreen.main.scale
         let tamano = CGSize(width: ancho * escala, height: ancho * escala * original.size.height / original.size.width)
-        guard let pequena = original.preparingThumbnail(of: tamano) else { return nil }
+        guard var pequena = original.preparingThumbnail(of: tamano) else { return nil }
+        if carpeta == "Carcasas", let dibujo = Carcasas.deClave(nombre) { pequena = NombreCarcasa.poner(en: pequena, dibujo) }
         miniaturas.setObject(pequena, forKey: clave)
         return pequena
     }
@@ -67,9 +70,7 @@ struct EditorConsola: View {
         _fotoFondo = AppStorage(FotoFondo.clave, de: consola)
         _materialId = AppStorage(MaterialCarcasa.clave, de: consola)
         _paletaId = AppStorage(PaletaBotones.clave, de: consola)
-        _opacidad = AppStorage(ClavesAspecto.opacidad, de: consola)
-        _tamanoBotones = AppStorage(ClavesAspecto.tamano, de: consola)
-        _ladoCambiado = AppStorage(ClavesAspecto.lado, de: consola)
+        _tipoBotones = AppStorage(TipoBotones.clave, de: consola)
     }
 
     enum Pestana: String, CaseIterable {
@@ -88,32 +89,33 @@ struct EditorConsola: View {
     @AppStorage private var modoH: String
     @AppStorage private var colorId: String
     @AppStorage private var estiloId: String
-    @AppStorage private var opacidad: Double
     @AppStorage(Vibracion.clave) private var vibracion = true
-    @AppStorage private var tamanoBotones: Double
     @AppStorage private var dibujoId: String
     @AppStorage private var fotoFondo: Double
     @AppStorage private var materialId: String
     @AppStorage private var paletaId: String
+    @AppStorage private var tipoBotones: String
     @State private var eligiendoFoto: PhotosPickerItem?
     @State private var preguntando = false
     @ObservedObject private var descargas = DescargasCarcasas.shared
     /// La última carcasa que se ha tocado
     @State private var pedida: String?
+    /// La de «Mis consolas» que espera a que se descargue su carcasa
+    @State private var guardadaPedida: String?
     /// El color que se está eligiendo, hasta que se aplica
     @State private var colorLibre: Color?
-    @AppStorage private var ladoCambiado: Bool
     @AppStorage(GiroPantalla.clave) private var giro = GiroPantalla.automatica.rawValue
     @AppStorage(BotonesCarcasa.claveCambios) private var cambiosBotones = 0
+    @AppStorage(BordeCarcasa.claveCambios) private var cambiosMarco = 0
     @Binding private var pestana: Pestana
 
     private var color: ColorCarcasa { ColorCarcasa.de(colorId) }
     /// Lleva una de las carcasas de la galería, que tienen sus propios colores
     private var conCarcasa: Bool { !tema.isEmpty && tema != Carcasas.basica }
-    private var dePiezas: Bool { tema.isEmpty || !consola.conBasica && !conCarcasa }
     private var pintura: PinturaCarcasa {
         PinturaCarcasa(color: color, paleta: PaletaBotones(rawValue: paletaId) ?? .candy, material: MaterialCarcasa(rawValue: materialId) ?? .plastic,
-                       dibujo: DibujoFondo(rawValue: dibujoId) ?? .lisa, estilo: EstiloArte(rawValue: estiloId) ?? .clay, foto: fotoFondo)
+                       dibujo: DibujoFondo(rawValue: dibujoId) ?? .lisa, estilo: EstiloArte(rawValue: estiloId) ?? .clay, foto: fotoFondo,
+                       botones: TipoBotones(rawValue: tipoBotones) ?? .rubber)
     }
     private let fondo = Color(hex: 0x1F1933)
     private let tarjeta = Color(hex: 0x2E2747)
@@ -164,6 +166,8 @@ struct EditorConsola: View {
                     case .pantallas: opcionesPantallas
                     case .botones: opcionesBotones
                     }
+                    // Lo que se acaba de cambiar se puede guardar desde cualquier pestaña
+                    if pestana != .carcasas { misConsolas(conLista: false).padding(.top, 10) }
                 }
                 .padding(.top, 10)
                 .padding(.bottom, 14)
@@ -174,7 +178,6 @@ struct EditorConsola: View {
         .background(RoundedRectangle(cornerRadius: 10).fill(fondo))
         .preguntaRestablecer($preguntando, tumbado: tumbado, alRestablecer)
         .onChange(of: pintura) { _, _ in ClavesAspecto.fijar(consola) }
-        .onChange(of: [opacidad, tamanoBotones, ladoCambiado ? 1 : 0]) { _, _ in ClavesAspecto.fijar(consola) }
     }
 
     private func icono(_ nombre: String, accion: @escaping () -> Void) -> some View {
@@ -210,6 +213,8 @@ struct EditorConsola: View {
         let familia = consola.familia(tumbado: tumbado, modo: modo)
         let ancho: CGFloat = tumbado ? 120 : 82
         return VStack(alignment: .leading, spacing: 10) {
+            misConsolas(conLista: true)
+            titulo("Carcasas")
             pista("Consolas de verdad para jugar. Cada una tiene su versión en vertical y en horizontal, para cada modo de pantallas.")
             LazyVGrid(columns: [GridItem(.adaptive(minimum: ancho), spacing: 8)], spacing: 8) {
                 ForEach(Carcasas.galeria(familia: familia)) { t in
@@ -222,7 +227,13 @@ struct EditorConsola: View {
                 }
             }
             if descargas.fallida != nil { pista(DescargasCarcasas.avisoFallo) }
+            if conCarcasa { interruptorMarco(tema) }
         }
+    }
+
+    /// Las que el usuario ha guardado con un nombre
+    private func misConsolas(conLista: Bool) -> some View {
+        MisConsolas(consola: consola, tumbado: tumbado, tema: tema, conLista: conLista, esperando: guardadaPedida, alPoner: poner)
     }
 
     /// Todo lo que solo se ve cuando se juega sin carcasa.
@@ -230,7 +241,7 @@ struct EditorConsola: View {
         VStack(alignment: .leading, spacing: 10) {
             elegirSinCarcasa
             titulo("Material")
-            if dePiezas { materialesDePiezas } else { materialesBasica }
+            materialesBasica
             titulo("Color")
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 46), spacing: 8)], spacing: 8) {
                 ForEach(ColorCarcasa.todos) { c in
@@ -247,6 +258,11 @@ struct EditorConsola: View {
                         }
                 }
             }
+            titulo("Colores mezclados")
+            ColoresMezclados(elegido: color, texto: .white) { c in
+                colorId = c.id
+                quitarCarcasa()
+            }
             ColorPicker(selection: Binding(get: { colorLibre ?? Color(hex: color.base) }, set: { colorLibre = $0 }), supportsOpacity: false) {
                 Text(T("Cualquier otro color")).font(.system(size: 15, weight: .bold, design: .rounded))
             }
@@ -259,17 +275,22 @@ struct EditorConsola: View {
                 quitarCarcasa()
                 colorLibre = nil
             }
-            if !dePiezas {
+            titulo("Tipo de botones")
+            tiposBotones
+            // La madera y el latón solo tienen un color
+            if pintura.botones.colorPropio == nil {
                 titulo("Botones")
                 paletas
             }
             titulo("Dibujo")
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 70), spacing: 8)], spacing: 8) {
                 ForEach(DibujoFondo.allCases) { d in
-                    casilla(d.nombre, elegida: dibujoId == d.rawValue && fotoFondo == 0) {
-                        FondoConsola(color: color, dibujo: d, estilo: EstiloArte(rawValue: estiloId) ?? .clay)
-                            .frame(height: 60)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    casilla(d.nombre, elegida: pintura.dibujo == d && fotoFondo == 0) {
+                        if let muestra = ConsolaBasica.muestra(PinturaCarcasa(color: color, dibujo: d)) {
+                            Image(uiImage: muestra).resizable()
+                                .frame(height: 46)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
                     } accion: {
                         dibujoId = d.rawValue
                         fotoFondo = 0
@@ -314,39 +335,35 @@ struct EditorConsola: View {
                     eligiendoFoto = nil
                 }
             }
-            // La básica ya trae los botones en su sitio: se mueven y se agrandan a mano
-            if dePiezas { ajustesDePiezas }
+            interruptorMarco(Carcasas.basica)
         }
     }
 
-    /// Jugar con carcasa o sin ella, y con cuál de las dos consolas que pinta la app.
+    /// El marco con brillo que la app pone alrededor de la carcasa, con sus colores.
+    private func interruptorMarco(_ de: String) -> some View {
+        // Se lee para que el interruptor cambie al tocarlo
+        let puesto = cambiosMarco >= 0 && BordeCarcasa.puesto(de)
+        return Toggle(isOn: Binding(get: { puesto }, set: { BordeCarcasa.poner($0, de) })) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(T("Marco de la consola")).font(.system(size: 15, weight: .bold, design: .rounded))
+                pista("Un borde brillante alrededor, con los colores que lleve la consola.")
+            }
+        }
+        .tint(Color(hex: color.base))
+        .padding(.top, 6)
+    }
+
+    /// Jugar con carcasa o sin ella.
     @ViewBuilder
     private var elegirSinCarcasa: some View {
         Toggle(isOn: Binding(get: { !conCarcasa }, set: { if $0 { quitarCarcasa(Carcasas.basica) } else { elegir(ultimoTema) } })) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Jugar sin carcasa").font(.system(size: 15, weight: .bold, design: .rounded))
                 pista(conCarcasa ? "Ahora llevas una carcasa. Si cambias algo de aquí, se quita."
-                      : dePiezas ? "Las pantallas van a todo el ancho, con tu color y tus botones."
-                                 : "Tu consola básica, con el color y el material que elijas.")
+                      : "Tu consola básica, con el color y el material que elijas.")
             }
         }
         .tint(Color(hex: color.base))
-        if consola.conBasica { elegirConsola }
-    }
-
-    @ViewBuilder
-    private var elegirConsola: some View {
-        titulo("Consola")
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-            casilla("Básica", elegida: tema == Carcasas.basica) {
-                Mascota(postura: .wave).frame(height: 64)
-            } accion: { quitarCarcasa(Carcasas.basica) }
-            casilla("De piezas", elegida: dePiezas) {
-                if let cruceta = Arte.tenida(pintura.estilo.pieza("dpad"), color: color.base) {
-                    Image(uiImage: cruceta).resizable().scaledToFit().frame(height: 56)
-                }
-            } accion: { quitarCarcasa("") }
-        }
     }
 
     /// Los colores no se notan en las carcasas de la galería: al cambiarlos se pasa a la consola básica.
@@ -357,7 +374,7 @@ struct EditorConsola: View {
     private var materialesBasica: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 70), spacing: 8)], spacing: 8) {
             ForEach(MaterialCarcasa.allCases) { m in
-                casilla(m.nombre, elegida: materialId == m.rawValue && !conCarcasa) {
+                casilla(m.nombre, elegida: pintura.material == m && !conCarcasa) {
                     if let muestra = ConsolaBasica.muestra(PinturaCarcasa(color: color, material: m)) {
                         Image(uiImage: muestra).resizable()
                             .frame(height: 46)
@@ -365,6 +382,22 @@ struct EditorConsola: View {
                     }
                 } accion: {
                     materialId = m.rawValue
+                    quitarCarcasa()
+                }
+            }
+        }
+    }
+
+    /// De qué están hechos los botones, con los colores elegidos
+    private var tiposBotones: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 70), spacing: 8)], spacing: 8) {
+            ForEach(TipoBotones.allCases) { b in
+                casilla(b.nombre, elegida: tipoBotones == b.rawValue && !conCarcasa) {
+                    if let muestra = ConsolaBasica.muestraBotones(PinturaCarcasa(color: color, paleta: pintura.paleta, botones: b)) {
+                        Image(uiImage: muestra).resizable().scaledToFit().frame(height: 46)
+                    }
+                } accion: {
+                    tipoBotones = b.rawValue
                     quitarCarcasa()
                 }
             }
@@ -389,37 +422,6 @@ struct EditorConsola: View {
                     quitarCarcasa()
                 }
             }
-        }
-    }
-
-    private var materialesDePiezas: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 70), spacing: 8)], spacing: 8) {
-            ForEach(EstiloArte.allCases) { e in
-                casilla(e.nombre, elegida: estiloId == e.rawValue) {
-                    if let boton = Arte.tenida(e.pieza("button"), color: color.base) {
-                        Image(uiImage: boton).resizable().scaledToFit().padding(10)
-                    }
-                } accion: {
-                    estiloId = e.rawValue
-                    quitarCarcasa("")
-                }
-            }
-        }
-    }
-
-    private var ajustesDePiezas: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            titulo("Tamaño de los botones")
-            Slider(value: $tamanoBotones, in: 0.7...1.4).tint(Color(hex: color.base))
-            titulo("Opacidad de los botones")
-            Slider(value: $opacidad, in: 0.2...1).tint(Color(hex: color.base))
-            Toggle(isOn: $ladoCambiado) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Cambiar de lado").font(.system(size: 15, weight: .bold, design: .rounded))
-                    pista("Pone A, B, X e Y a la izquierda y las flechas a la derecha.")
-                }
-            }
-            .tint(Color(hex: color.base))
         }
     }
 
@@ -574,15 +576,38 @@ struct EditorConsola: View {
 
     // MARK: Acciones
 
-    /// La básica o, vacía, la de piezas. Si se estaba descargando una carcasa, ya no se pone.
+    /// Si se estaba descargando una carcasa, ya no se pone.
     private func quitarCarcasa(_ otra: String) {
         pedida = nil
+        guardadaPedida = nil
         tema = otra
+    }
+
+    /// Una de «Mis consolas», tal como se guardó. Si su carcasa ya no está en el móvil, se descarga antes.
+    private func poner(_ guardada: ConsolaGuardada) {
+        let suyo = ConsolasGuardadas.tema(guardada.aspecto, consola)
+        guard !suyo.isEmpty, suyo != Carcasas.basica else {
+            ConsolasGuardadas.poner(guardada.aspecto, en: consola)
+            return quitarCarcasa(suyo)
+        }
+        pedida = suyo
+        guardadaPedida = guardada.id
+        Task {
+            let lista = await descargas.traer(suyo)
+            guard guardadaPedida == guardada.id else { return }
+            guardadaPedida = nil
+            guard lista else { return }
+            pedida = nil
+            ConsolasGuardadas.poner(guardada.aspecto, en: consola)
+            tema = suyo
+            ultimoTema = suyo
+        }
     }
 
     /// Se pone cuando está descargada. Si mientras tanto se toca otra, vale la última.
     private func elegir(_ id: String) {
         pedida = id
+        guardadaPedida = nil
         Task {
             guard await descargas.traer(id), pedida == id else { return }
             pedida = nil

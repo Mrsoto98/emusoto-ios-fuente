@@ -75,7 +75,7 @@ enum LineasTexto {
     /// Corta la traducción en tantos trozos como líneas hay, cada uno con más o menos lo que dice su línea
     static func cortar(_ lineas: [String], _ traduccion: String) -> [String] {
         let palabras = traduccion.split(separator: " ").map(String.init)
-        let original = lineas.map { $0.split(separator: " ").map(String.init) }
+        let original = lineas.map(palabrasDe)
         var finales = [0]
         for p in palabras { finales.append(finales[finales.count - 1] + p.count + 1) }
         var marcas = frases(original.flatMap { $0 })
@@ -120,13 +120,18 @@ enum LineasTexto {
         return palabra.count <= palabrita ? 4 : 0
     }
 
+    /// En japonés no hay espacios detrás de los puntos, y puede que en ninguna parte
+    private static func palabrasDe(_ linea: String) -> [String] {
+        linea.split { $0 == " " || $0 == "\u{3000}" }.flatMap { Japones.esta(en: String($0)) ? Japones.frases(String($0)) : [String($0)] }
+    }
+
     /// Dónde empieza cada frase, y el final de la última
     private static func frases(_ palabras: [String]) -> [Int] {
         var marcas = [0]
         var largo = 0
         for (i, p) in palabras.enumerated() {
             largo += p.count + 1
-            let acaba = p.last.map { ".!?…".contains($0) } ?? false
+            let acaba = p.last { $0 != "」" && $0 != "』" }.map { ".!?…。！？".contains($0) } ?? false
             if i == palabras.count - 1 || (acaba && !abreviadas.contains(p)) { marcas.append(largo) }
         }
         return marcas.count == 1 ? [0, 0] : marcas
@@ -135,12 +140,12 @@ enum LineasTexto {
     // MARK: Letras
 
     /// Las letras, de la a a la z, y los huecos de los nombres, que son el 0
-    private static func letrasYNombres(_ texto: String) -> [UInt8] {
+    private static func letrasYNombres(_ texto: String) -> [UInt16] {
         guard texto.contains(where: TextosJuego.esHueco) else { return IndiceTextos.letras(texto) }
         return texto.flatMap { TextosJuego.esHueco($0) ? [0] : IndiceTextos.letras(String($0)) }
     }
 
-    private static func medida(_ letras: ArraySlice<UInt8>) -> Int { letras.reduce(0) { $0 + ($1 == 0 ? largoDeNombre : 1) } }
+    private static func medida(_ letras: ArraySlice<UInt16>) -> Int { letras.reduce(0) { $0 + ($1 == 0 ? largoDeNombre : 1) } }
 
     private struct Alineado {
         let coste: Int
@@ -149,7 +154,7 @@ enum LineasTexto {
     }
 
     /// Cómo convertir `texto` en `escrito` con los menos cambios. Los sitios son los del trozo de `texto` que se usa
-    private static func alinear(_ texto: [UInt8], _ escrito: [UInt8], inicioLibre: Bool, finalLibre: Bool) -> Alineado {
+    private static func alinear(_ texto: [UInt16], _ escrito: [UInt16], inicioLibre: Bool, finalLibre: Bool) -> Alineado {
         let n = escrito.count
         var costes = (0...n).map { $0 * mal }
         var inicios = [Int](repeating: 0, count: n + 1)

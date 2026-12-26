@@ -14,6 +14,8 @@ struct BotonesCarcasa: Equatable {
     let tema: String
     /// Empieza en 1
     let estilo: Int
+    /// En la consola básica, los de la app son de lo mismo: los hace `BotonesBase`
+    var basica: PinturaCarcasa?
 
     /// Los oscuros de siempre, iguales en todas las carcasas
     static let sencillos = 0
@@ -92,7 +94,9 @@ struct BotonesCarcasa: Equatable {
 
     // MARK: Dibujos
 
+    @MainActor
     func imagen(_ pieza: Pieza) -> UIImage? {
+        if let basica { return BotonesBase.deApp(pieza, basica) }
         let clave = "\(tema)/\(estilo)/\(pieza.rawValue)" as NSString
         if let hecha = Self.cache.object(forKey: clave) { return hecha }
         guard let hojas = Self.hojas, let hoja = hojas.cases[tema], let sitio = Self.sitio(pieza, hoja, hojas, fila: estilo - 1),
@@ -160,6 +164,7 @@ struct DibujoBotonCarcasa: View {
     var estado: BotonesCarcasa.Estado = .normal
     var pulsado = false
     @Environment(\.botonHundido) private var hundido
+    @Environment(\.botonesCarcasa) private var botones
 
     /// De 0 a 1
     private var hondo: CGFloat { pulsado || hundido ? 1 : estado == .encendido ? 0.6 : 0 }
@@ -174,7 +179,11 @@ struct DibujoBotonCarcasa: View {
             let hundirse: CGFloat = alto * 0.04 * hondo
             let margen: CGFloat = hueco + hundirse
             ZStack {
-                pieza(largo ? .huecoLargo : .hueco)
+                if botones?.basica != nil, let suyo = largo ? BotonesBase.huecoLargoDeApp : BotonesBase.huecoDeApp {
+                    Image(uiImage: suyo).resizable().interpolation(.high)
+                } else {
+                    pieza(largo ? .huecoLargo : .hueco)
+                }
                 ZStack {
                     Image(uiImage: imagen).resizable().interpolation(.high)
                         .brightness(estado == .tachado ? -0.16 : 0)
