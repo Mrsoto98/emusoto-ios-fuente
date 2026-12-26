@@ -12,8 +12,6 @@ emusoto abre copias de tus propios juegos y juegos homebrew de Game Boy, Game Bo
 - `nucleos/`: los motores de Game Boy/GBA y PSP, ya compilados.
 - `project.yml` y `codemagic.yaml`: el proyecto de Xcode y los pasos exactos para compilarlo.
 
-Algunas carcasas de la app no están aquí. Son solo dibujos: el código es el mismo y la app funciona sin ellas.
-
 ## Compilar
 
 Hace falta un Mac con Xcode, Python 3, CMake y [XcodeGen](https://github.com/yonaskolb/XcodeGen). El flujo `ios-comprobar` de `codemagic.yaml` lleva todos los pasos, sin firma y sin claves de Apple. Para instalarla en un iPhone, usa tu propio identificador de app y tu firma.
@@ -32,6 +30,9 @@ Hace falta un Mac con Xcode, Python 3, CMake y [XcodeGen](https://github.com/yon
 | Bergamot | Traductor | MPL-2.0 | https://github.com/browsermt/bergamot-translator |
 | ZIPFoundation | Abrir .zip | MIT | https://github.com/weichsel/ZIPFoundation |
 | LZMA SDK | Abrir .7z | Dominio público | https://github.com/ip7z/7zip |
+| IPAdic | Diccionario de japonés | NAIST | https://github.com/taku910/mecab |
+| wordfreq | Palabras corrientes del japonés | CC BY-SA 4.0 | https://github.com/rspeer/wordfreq |
+| three.js | Animación 3D del cartucho | MIT | https://github.com/mrdoob/three.js |
 | Pixelify Sans | Letra | OFL-1.1 | https://github.com/eifetx/Pixelify-Sans |
 
 mGBA y PPSSPP van sin cambios, tal como los compila [libretro](https://buildbot.libretro.com/nightly/apple/ios-arm64/latest/).
